@@ -44,6 +44,7 @@ import {
   evaluateClusterIdentityHintSafety,
   evaluatePreOpenLoginRecovery,
   shouldRetryPairingAsFreshLogin,
+  shouldRecoverPostPair401OnTempSocket,
   evaluateInitialAppStateSyncAction,
   resolveInitialAppStateSyncCollections,
   shouldReuseActivePairingSession,
@@ -1895,6 +1896,95 @@ test('Baileys Bad MAC session recreation, live notify unbuffer & libsignal throt
   assert.ok(fs.readFileSync(recvPath, 'utf-8').includes('__ALIX_BAD_MAC_SESSION_RECREATION__'));
   assert.ok(fs.readFileSync(eventBufPath, 'utf-8').includes('__ALIX_LIVE_NOTIFY_UNBUFFER__'));
   assert.ok(fs.readFileSync(cipherPath, 'utf-8').includes('__ALIX_SAFE_LIBSIGNAL_LOG__'));
+});
+
+test('shouldRecoverPostPair401OnTempSocket aligns platform or falls back to chrome without purging freshly paired sockets', () => {
+  // Mismatched Personal -> Business platform aligns first
+  assert.deepEqual(
+    shouldRecoverPostPair401OnTempSocket({
+      statusCode: 401,
+      companionMode: 'android',
+      isNewLoginReceived: true,
+      creds: { platform: 'smba', account: { details: 'ok' }, me: { id: '923001234567:1@s.whatsapp.net' } },
+    }),
+    {
+      shouldRecover: true,
+      nextCompanionMode: 'smb_android',
+      reason: 'aligned_platform_retry',
+    }
+  );
+
+  // Mismatched Business -> Personal platform aligns first
+  assert.deepEqual(
+    shouldRecoverPostPair401OnTempSocket({
+      statusCode: 401,
+      companionMode: 'smb_android',
+      pairAccepted: true,
+      creds: { platform: 'android' },
+    }),
+    {
+      shouldRecover: true,
+      nextCompanionMode: 'android',
+      reason: 'aligned_platform_retry',
+    }
+  );
+
+  // Already-aligned Android mode falls back cleanly to Chrome Web once on post-pair 401
+  assert.deepEqual(
+    shouldRecoverPostPair401OnTempSocket({
+      statusCode: 401,
+      companionMode: 'android',
+      isNewLoginReceived: true,
+      creds: { platform: 'android' },
+    }),
+    {
+      shouldRecover: true,
+      nextCompanionMode: 'chrome',
+      reason: 'fallback_chrome_401',
+    }
+  );
+
+  // Chrome mode already failed with 401 -> do not loop
+  assert.deepEqual(
+    shouldRecoverPostPair401OnTempSocket({
+      statusCode: 401,
+      companionMode: 'chrome',
+      isNewLoginReceived: true,
+    }),
+    {
+      shouldRecover: false,
+      nextCompanionMode: 'chrome',
+      reason: 'already_chrome_401',
+    }
+  );
+
+  // Non-401 or unpaired 401 -> do not recover
+  assert.equal(
+    shouldRecoverPostPair401OnTempSocket({
+      statusCode: 515,
+      companionMode: 'android',
+      isNewLoginReceived: true,
+    }).shouldRecover,
+    false
+  );
+  assert.equal(
+    shouldRecoverPostPair401OnTempSocket({
+      statusCode: 401,
+      companionMode: 'android',
+      isNewLoginReceived: false,
+      pairAccepted: false,
+      creds: null,
+    }).shouldRecover,
+    false
+  );
+});
+
+test('Baileys fast initial pre-key upload and companion_finish error telemetry patches are applied', () => {
+  const socketPath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'socket.js');
+  const recvPath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'messages-recv.js');
+
+  assert.ok(fs.readFileSync(socketPath, 'utf-8').includes('__ALIX_FAST_INITIAL_PREKEYS__'));
+  assert.ok(fs.readFileSync(recvPath, 'utf-8').includes('__ALIX_LOG_LINK_CODE_ERROR__'));
 });
 
 

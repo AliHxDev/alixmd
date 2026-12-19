@@ -2465,6 +2465,10 @@ test('Baileys pairing patches emit webInfo for SMB_ANDROID/ANDROID, canonical CH
   // Guard against Invalid buffer crash on non-primary_hello link_code_companion_reg notifications
   const recvSrc = fs.readFileSync(recvPath, 'utf-8');
   assert.ok(recvSrc.includes('__ALIX_SAFE_LINK_CODE_REG__'));
+  assert.ok(recvSrc.includes('__ALIX_LOG_LINK_CODE_ERROR__'));
+
+  const socketPath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'socket.js');
+  assert.ok(fs.readFileSync(socketPath, 'utf-8').includes('__ALIX_FAST_INITIAL_PREKEYS__'));
 });
 
 test('WhatsApp Business pairing helpers accurately detect business profiles, align creds.platform, and preserve sessions across 515/516/isNewLogin closes', async () => {

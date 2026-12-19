@@ -775,3 +775,156 @@ if (fs.existsSync(eventBufferPath)) {
     }
   }
 }
+
+// 11. Patch Baileys Socket/socket.js so freshly paired sessions never stall 10–30s on "Logging in..."
+//     generating & uploading 812 Curve25519 pre-keys before sendPassiveIq('active') and connection:'open'.
+//     Uses a fast 100-key initial batch (WhatsApp auto-requests refills via PreKeyLow) and caps the
+//     blocking wait at 5s while letting the upload complete cleanly in the background.
+if (fs.existsSync(socketPath)) {
+  let socketPreKeySrc = fs.readFileSync(socketPath, 'utf-8');
+  if (socketPreKeySrc.includes('__ALIX_FAST_INITIAL_PREKEYS__')) {
+    console.log('[patch-baileys-smb] Baileys fast initial pre-key login patch already applied.');
+  } else {
+    const oldPreKeyCountLine = `            if (preKeyCount === 0)
+                count = INITIAL_PREKEY_COUNT;`;
+    const newPreKeyCountLine = `            // __ALIX_FAST_INITIAL_PREKEYS__
+            if (preKeyCount === 0)
+                count = Math.min(INITIAL_PREKEY_COUNT, 100);`;
+
+    const oldSuccessUploadCall = `            await uploadPreKeysToServerIfRequired();
+            await sendPassiveIq('active');`;
+    const newSuccessUploadCall = `            // __ALIX_FAST_INITIAL_PREKEYS__
+            const __alixPreKeyTask = uploadPreKeysToServerIfRequired();
+            await Promise.race([
+                __alixPreKeyTask,
+                new Promise((resolve) => {
+                    const __t = setTimeout(resolve, 5000);
+                    if (typeof __t?.unref === 'function') __t.unref();
+                })
+            ]);
+            await sendPassiveIq('active');`;
+
+    let patched = false;
+    if (socketPreKeySrc.includes(oldPreKeyCountLine)) {
+      socketPreKeySrc = socketPreKeySrc.replace(oldPreKeyCountLine, newPreKeyCountLine);
+      patched = true;
+    }
+    if (socketPreKeySrc.includes(oldSuccessUploadCall)) {
+      socketPreKeySrc = socketPreKeySrc.replace(oldSuccessUploadCall, newSuccessUploadCall);
+      patched = true;
+    }
+    if (patched) {
+      fs.writeFileSync(socketPath, socketPreKeySrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys fast initial pre-key login patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected socket.js pre-key login pattern not found; skipping.');
+    }
+  }
+}
+
+// 12. Patch Baileys Socket/messages-recv.js companion_finish IQ to emit structured error details
+//     if WhatsApp rejects the phone's pairing confirmation (prevents silent "Logging in..." hangs).
+if (fs.existsSync(messagesRecvPath)) {
+  let recvFinishSrc = fs.readFileSync(messagesRecvPath, 'utf-8');
+  if (recvFinishSrc.includes('__ALIX_LOG_LINK_CODE_ERROR__')) {
+    console.log('[patch-baileys-smb] Baileys companion_finish error telemetry patch already applied.');
+  } else {
+    const oldCompanionFinishQuery = `                await query({
+                    tag: 'iq',
+                    attrs: {
+                        to: S_WHATSAPP_NET,
+                        type: 'set',
+                        id: sock.generateMessageTag(),
+                        xmlns: 'md'
+                    },
+                    content: [
+                        {
+                            tag: 'link_code_companion_reg',
+                            attrs: {
+                                jid: authState.creds.me.id,
+                                stage: 'companion_finish'
+                            },
+                            content: [
+                                {
+                                    tag: 'link_code_pairing_wrapped_key_bundle',
+                                    attrs: {},
+                                    content: encryptedPayload
+                                },
+                                {
+                                    tag: 'companion_identity_public',
+                                    attrs: {},
+                                    content: authState.creds.signedIdentityKey.public
+                                },
+                                {
+                                    tag: 'link_code_pairing_ref',
+                                    attrs: {},
+                                    content: ref
+                                }
+                            ]
+                        }
+                    ]
+                });
+                authState.creds.registered = true;
+                ev.emit('creds.update', authState.creds);`;
+
+    const newCompanionFinishQuery = `                // __ALIX_LOG_LINK_CODE_ERROR__
+                try {
+                    await query({
+                        tag: 'iq',
+                        attrs: {
+                            to: S_WHATSAPP_NET,
+                            type: 'set',
+                            id: sock.generateMessageTag(),
+                            xmlns: 'md'
+                        },
+                        content: [
+                            {
+                                tag: 'link_code_companion_reg',
+                                attrs: {
+                                    jid: authState.creds.me.id,
+                                    stage: 'companion_finish'
+                                },
+                                content: [
+                                    {
+                                        tag: 'link_code_pairing_wrapped_key_bundle',
+                                        attrs: {},
+                                        content: encryptedPayload
+                                    },
+                                    {
+                                        tag: 'companion_identity_public',
+                                        attrs: {},
+                                        content: authState.creds.signedIdentityKey.public
+                                    },
+                                    {
+                                        tag: 'link_code_pairing_ref',
+                                        attrs: {},
+                                        content: ref
+                                    }
+                                ]
+                            }
+                        ]
+                    }, 20000);
+                }
+                catch (__alixFinishErr) {
+                    try {
+                        sock?.ws?.emit?.('__alix_pair_error', {
+                            stage: 'companion_finish',
+                            code: __alixFinishErr?.output?.statusCode ?? __alixFinishErr?.data?.attrs?.code ?? null,
+                            message: __alixFinishErr?.message || String(__alixFinishErr)
+                        });
+                    } catch {}
+                    throw __alixFinishErr;
+                }
+                authState.creds.registered = true;
+                ev.emit('creds.update', authState.creds);`;
+
+    if (recvFinishSrc.includes(oldCompanionFinishQuery)) {
+      recvFinishSrc = recvFinishSrc.replace(oldCompanionFinishQuery, newCompanionFinishQuery);
+      fs.writeFileSync(messagesRecvPath, recvFinishSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys companion_finish error telemetry & 20s timeout patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected messages-recv.js companion_finish pattern not found; skipping.');
+    }
+  }
+}
+

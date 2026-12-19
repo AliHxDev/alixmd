@@ -2425,6 +2425,66 @@ export function shouldRetryPairingAsFreshLogin(params: {
   return !Number.isFinite(counter) || counter <= 0;
 }
 
+export interface PostPair401RecoveryDecision {
+  shouldRecover: boolean;
+  nextCompanionMode: PairingCompanionIdentity;
+  reason: 'not_401' | 'not_paired' | 'aligned_platform_retry' | 'fallback_chrome_401' | 'already_chrome_401';
+}
+
+/**
+ * Decides whether a temporary pairing-code or QR socket that already received
+ * `isNewLogin` / `pair-success` and then immediately closes with HTTP 401 should
+ * be recovered via `finalizeSecondarySessionAfterPairing` instead of purged.
+ */
+export function shouldRecoverPostPair401OnTempSocket(params: {
+  statusCode?: number;
+  companionMode: PairingCompanionIdentity;
+  isNewLoginReceived?: boolean;
+  pairAccepted?: boolean;
+  creds?: { account?: unknown; me?: { id?: string }; platform?: unknown } | null;
+}): PostPair401RecoveryDecision {
+  if (params.statusCode !== 401) {
+    return {
+      shouldRecover: false,
+      nextCompanionMode: params.companionMode,
+      reason: 'not_401',
+    };
+  }
+  const hasPairedCreds = Boolean(
+    params.isNewLoginReceived || params.pairAccepted || (params.creds?.account && params.creds?.me?.id)
+  );
+  if (!hasPairedCreds) {
+    return {
+      shouldRecover: false,
+      nextCompanionMode: params.companionMode,
+      reason: 'not_paired',
+    };
+  }
+  if (params.companionMode === 'chrome') {
+    return {
+      shouldRecover: false,
+      nextCompanionMode: 'chrome',
+      reason: 'already_chrome_401',
+    };
+  }
+  const aligned = alignAndroidModeForPlatform(
+    params.companionMode,
+    typeof params.creds?.platform === 'string' ? params.creds.platform : undefined
+  );
+  if (aligned !== params.companionMode) {
+    return {
+      shouldRecover: true,
+      nextCompanionMode: aligned,
+      reason: 'aligned_platform_retry',
+    };
+  }
+  return {
+    shouldRecover: true,
+    nextCompanionMode: 'chrome',
+    reason: 'fallback_chrome_401',
+  };
+}
+
 export function evaluateInitialAppStateSyncAction(params: {
   isOpen: boolean;
   hasMyAppStateKeyId: boolean;
