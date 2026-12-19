@@ -1979,12 +1979,20 @@ test('shouldRecoverPostPair401OnTempSocket aligns platform or falls back to chro
   );
 });
 
-test('Baileys fast initial pre-key upload and companion_finish error telemetry patches are applied', () => {
+test('Baileys fast initial pre-key upload, non-blocking CB:success, bounded resyncAppState, safe history sync, and companion_finish telemetry patches are applied', () => {
   const socketPath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'socket.js');
   const recvPath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'messages-recv.js');
+  const chatsPath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'chats.js');
+  const historyPath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Utils', 'history.js');
 
-  assert.ok(fs.readFileSync(socketPath, 'utf-8').includes('__ALIX_FAST_INITIAL_PREKEYS__'));
+  const socketSrc = fs.readFileSync(socketPath, 'utf-8');
+  const chatsSrc = fs.readFileSync(chatsPath, 'utf-8');
+  assert.ok(socketSrc.includes('__ALIX_FAST_INITIAL_PREKEYS__'));
+  assert.ok(socketSrc.includes('__ALIX_NONBLOCKING_CB_SUCCESS__'));
   assert.ok(fs.readFileSync(recvPath, 'utf-8').includes('__ALIX_LOG_LINK_CODE_ERROR__'));
+  assert.ok(chatsSrc.includes('__ALIX_BOUNDED_RESYNC_APP_STATE__'));
+  assert.ok(chatsSrc.includes("}, 'resync-app-state');"));
+  assert.ok(fs.readFileSync(historyPath, 'utf-8').includes('__ALIX_SAFE_HISTORY_SYNC__'));
 });
 
 

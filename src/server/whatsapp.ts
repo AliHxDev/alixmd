@@ -8180,19 +8180,11 @@ class WhatsAppService {
       void (async () => {
         let syncOk = false;
         try {
-          // Sync critical collections FIRST so WhatsApp mobile immediately exits "Logging in..."
-          await withTimeout(
-            (sock as any).resyncAppState(criticalFirst, true),
-            12_000,
-            'Initial critical app-state sync timeout'
-          );
+          // Sync critical collections FIRST (each w:sync:app:state IQ is bounded to 12s inside
+          // Baileys chats.js with its own isolated 'resync-app-state' mutex so it never blocks
+          // APP_STATE_SYNC_KEY_SHARE or piles up duplicate mutex waiters).
+          await (sock as any).resyncAppState(criticalFirst, true);
           syncOk = true;
-          // Complete non-critical regular collections right behind without blocking login dismissal
-          void withTimeout(
-            (sock as any).resyncAppState(secondaryRegular, true),
-            15_000,
-            'Initial regular app-state sync timeout'
-          ).catch(() => {});
         } catch {
           syncOk = false;
         } finally {
@@ -8203,11 +8195,17 @@ class WhatsAppService {
           alreadySucceeded = true;
           cleanup();
           finalizeCounter();
+          try {
+            void (sock as any).sendPresenceUpdate?.('available')?.catch?.(() => {});
+          } catch {}
+          // Complete non-critical regular collections sequentially AFTER critical sync exits
+          // "Logging in..." so it never contends for the app-state mutex during login dismissal.
+          void Promise.resolve((sock as any).resyncAppState(secondaryRegular, true)).catch(() => {});
           return;
         }
 
-        // Retry cleanly after 2.5s if socket is still open (handles slow Business/iOS app-state bursts)
-        // Do NOT poison accountSyncCounter = 1 on failure so the next reconnect finishes cleanly!
+        // Retry cleanly after 2s once the previous transaction actually settled
+        // (do NOT poison accountSyncCounter = 1 on failure so reconnect retries cleanly).
         const nextAction = evaluateInitialAppStateSyncAction({
           isOpen: isOpen || Boolean((sock as any)?.ws?.isOpen),
           hasMyAppStateKeyId: Boolean(stateCreds?.myAppStateKeyId),
@@ -8220,7 +8218,7 @@ class WhatsAppService {
           retryTimer = setTimeout(() => {
             retryTimer = null;
             runInitialAppStateSync();
-          }, 2500);
+          }, 2000);
           if (retryTimer.unref) retryTimer.unref();
         } else if (nextAction === 'done') {
           cleanup();
@@ -9196,8 +9194,8 @@ class WhatsAppService {
       }
       this.sock = sock;
 
-      // Fast 10s pre-open handshake guard for freshly paired primary sessions:
-      // prevents Android/SMBAndroid login stalls from leaving the user's phone stuck on "Logging in...".
+      // Fast 12s pre-open handshake guard for freshly paired primary sessions:
+      // retries Android/SMB once at 12s and auto-falls back to Chrome Web at 24s before phone times out.
       let primaryPreOpenStallTimer: ReturnType<typeof setTimeout> | null = null;
       const clearPrimaryPreOpenStallTimer = () => {
         if (primaryPreOpenStallTimer) {
@@ -9237,7 +9235,7 @@ class WhatsAppService {
               );
             } else {
               this.addLog(
-                `Primary login handshake stalled >24s — forcing clean socket retry (attempt #${this.primaryPreOpenLoginAttempts})...`,
+                `Primary login handshake stalled >12s — forcing clean socket retry (attempt #${this.primaryPreOpenLoginAttempts})...`,
                 'warn'
               );
             }
@@ -9256,7 +9254,7 @@ class WhatsAppService {
               'Retrying primary WhatsApp login handshake...'
             );
           }
-        }, 24_000);
+        }, 12_000);
         if (primaryPreOpenStallTimer.unref) primaryPreOpenStallTimer.unref();
       }
 
@@ -9385,9 +9383,6 @@ class WhatsAppService {
             writeCompanionMode(this.sessionDir, alignedPrimaryMode);
           }
           pendingCredsSave = pendingCredsSave.then(() => saveCreds()).catch(() => {});
-        }
-        if (update.receivedPendingNotifications) {
-          clearPrimaryPreOpenStallTimer();
         }
         const { connection, lastDisconnect } = update;
 
@@ -16345,7 +16340,7 @@ class WhatsAppService {
               );
             } else {
               this.addLog(
-                `Login handshake stalled >24s for +${cleanStallPhone}. Retrying cleanly (attempt #${curAttempts + 1})...`,
+                `Login handshake stalled >12s for +${cleanStallPhone}. Retrying cleanly (attempt #${curAttempts + 1})...`,
                 'warn'
               );
             }
@@ -16366,15 +16361,12 @@ class WhatsAppService {
             if (timer.unref) timer.unref();
             this.secondaryReconnectTimers.set(cleanStallPhone, timer);
           }
-        }, 24_000);
+        }, 12_000);
         if (secPreOpenStallTimer.unref) secPreOpenStallTimer.unref();
       }
 
       liveSock.ev.on('connection.update', async (u: Partial<ConnectionState>) => {
         if (isSupersededFinalize()) return;
-        if (u.receivedPendingNotifications) {
-          clearSecPreOpenStallTimer();
-        }
         if (u.connection === 'open' && !postConnectDone) {
           clearSecPreOpenStallTimer();
           if (finalizePhoneKey && this.secondaryFinalizeSock.get(finalizePhoneKey) === liveSock) {
@@ -16898,6 +16890,13 @@ class WhatsAppService {
     let qrPaired = false;
     let qrNewLoginReceived = false;
     let qrFinalizeTriggered = false;
+    let qrPostLoginWatchdog: ReturnType<typeof setTimeout> | null = null;
+    const clearQrPostLoginWatchdog = () => {
+      if (qrPostLoginWatchdog) {
+        clearTimeout(qrPostLoginWatchdog);
+        qrPostLoginWatchdog = null;
+      }
+    };
     const alignQrCompanionModeFromCreds = () => {
       const aligned = reconcileCompanionModeWithCredsPlatform(
         companionMode,
@@ -16937,6 +16936,37 @@ class WhatsAppService {
           }
           alignQrCompanionModeFromCreds();
           pendingQrCredsSave = pendingQrCredsSave.then(() => saveCreds()).catch(() => {});
+          if (!qrPostLoginWatchdog && !qrFinalizeTriggered) {
+            qrPostLoginWatchdog = setTimeout(async () => {
+              qrPostLoginWatchdog = null;
+              if (qrFinalizeTriggered || this.isShuttingDown) return;
+              qrFinalizeTriggered = true;
+              try {
+                await pendingQrCredsSave;
+                await saveCreds();
+              } catch {}
+              const fallbackQrPhone =
+                tempSock.user?.id?.split(':')[0].split('@')[0].replace(/\D/g, '') ||
+                (state.creds?.me?.id ? String(state.creds.me.id).split(':')[0].split('@')[0].replace(/\D/g, '') : '');
+              if (fallbackQrPhone && /^\d{7,16}$/.test(fallbackQrPhone)) {
+                const durableDir = this.promoteSecondaryDir(tempDir, fallbackQrPhone);
+                this.addLog(
+                  `QR temp socket stalled >15s after isNewLogin for +${fallbackQrPhone} — handing off directly to finalize connection.`,
+                  'warn'
+                );
+                try {
+                  tempSock.ev.removeAllListeners('connection.update');
+                  tempSock.ev.removeAllListeners('creds.update');
+                  tempSock.ev.removeAllListeners('messages.upsert');
+                  tempSock.end(undefined);
+                } catch {}
+                this.finalizeSecondarySessionAfterPairing(durableDir, fallbackQrPhone, 'QR', {
+                  isRestore: false,
+                }).catch(() => {});
+              }
+            }, 15_000);
+            if (qrPostLoginWatchdog.unref) qrPostLoginWatchdog.unref();
+          }
         }
         if (u.qr && !isDone) {
           isDone = true;
@@ -16944,6 +16974,7 @@ class WhatsAppService {
           this.addLog('Live WhatsApp QR code generated via isolated session.', 'success');
           resolve(u.qr);
         } else if (u.connection === 'open') {
+          clearQrPostLoginWatchdog();
           qrPaired = true;
           try {
             (tempSock.ev as any).flush?.();
@@ -17064,6 +17095,7 @@ class WhatsAppService {
             }
           } catch {}
         } else if (u.connection === 'close') {
+          clearQrPostLoginWatchdog();
           const statusCode = (u.lastDisconnect?.error as any)?.output?.statusCode;
           const shouldFinalizeQr = shouldFinalizePairedSessionOnClose({
             statusCode,
@@ -17109,7 +17141,9 @@ class WhatsAppService {
               this.finalizeSecondarySessionAfterPairing(durableOrTempDir, resolvedPhone, 'QR').catch(() => {});
             }, 250);
           } else if (qrPaired && !this.isShuttingDown) {
-            const linkedPhone = tempSock.user?.id ? tempSock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '';
+            const linkedPhone =
+              (tempSock.user?.id ? tempSock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '') : '') ||
+              (state.creds?.me?.id ? String(state.creds.me.id).split(':')[0].split('@')[0].replace(/\D/g, '') : '');
             const qrPostPair401 = shouldRecoverPostPair401OnTempSocket({
               statusCode,
               companionMode: alignQrCompanionModeFromCreds(),
@@ -17517,10 +17551,57 @@ class WhatsAppService {
     };
     this.activePairSessions.set(cleanPhone, pairSessionEntry);
 
+    let pairPostLoginWatchdog: ReturnType<typeof setTimeout> | null = null;
+    let pairHelloWatchdog: ReturnType<typeof setTimeout> | null = null;
+    const clearPairWatchdogs = () => {
+      if (pairPostLoginWatchdog) {
+        clearTimeout(pairPostLoginWatchdog);
+        pairPostLoginWatchdog = null;
+      }
+      if (pairHelloWatchdog) {
+        clearTimeout(pairHelloWatchdog);
+        pairHelloWatchdog = null;
+      }
+    };
     try {
       (tempSock as any).ws?.on?.('CB:notification,type:link_code_companion_reg', () => {
         pairSessionEntry.primaryHelloSeen = true;
         this.addLog(`Phone entered pairing code for +${cleanPhone} — completing companion_finish handshake...`, 'info');
+        if (!pairHelloWatchdog && !pairAccepted && !finalizeTriggered) {
+          pairHelloWatchdog = setTimeout(async () => {
+            pairHelloWatchdog = null;
+            if (finalizeTriggered || pairAccepted || this.isShuttingDown) return;
+            if (this.isCredsPaired(state.creds)) {
+              finalizeTriggered = true;
+              pairAccepted = true;
+              try {
+                await pendingPairCredsSave;
+                await saveCreds();
+              } catch {}
+              const durableDir = this.promoteSecondaryDir(tempDir, cleanPhone);
+              this.addLog(
+                `Pairing temp socket stalled >22s after primary_hello for +${cleanPhone} — handing off directly to finalize connection.`,
+                'warn'
+              );
+              try {
+                tempSock.ev.removeAllListeners('connection.update');
+                tempSock.ev.removeAllListeners('creds.update');
+                tempSock.ev.removeAllListeners('messages.upsert');
+                tempSock.end(undefined);
+              } catch {}
+              this.finalizeSecondarySessionAfterPairing(durableDir, cleanPhone, 'Pairing Code', {
+                isRestore: false,
+              }).catch(() => {});
+            } else {
+              this.addLog(
+                `Pairing confirmation stalled >22s after code entry for +${cleanPhone} (no pair-success received). Cleaning up socket so user can retry cleanly.`,
+                'warn'
+              );
+              this.cleanupEphemeralPairForPhone(cleanPhone, true);
+            }
+          }, 22_000);
+          if (pairHelloWatchdog.unref) pairHelloWatchdog.unref();
+        }
       });
       (tempSock as any).ws?.on?.('__alix_pair_error', (info: any) => {
         this.addLog(
@@ -17543,11 +17624,42 @@ class WhatsAppService {
         pairAccepted = true;
         pairSessionEntry.pairAccepted = true;
         clearTimeout(sessionTimer);
+        if (pairHelloWatchdog) {
+          clearTimeout(pairHelloWatchdog);
+          pairHelloWatchdog = null;
+        }
         alignPairCompanionModeFromCreds();
         pendingPairCredsSave = pendingPairCredsSave.then(() => saveCreds()).catch(() => {});
         this.addLog(`Pairing handshake verified (isNewLogin) for +${cleanPhone}; awaiting final stream handoff...`, 'info');
+        if (!pairPostLoginWatchdog && !finalizeTriggered) {
+          pairPostLoginWatchdog = setTimeout(async () => {
+            pairPostLoginWatchdog = null;
+            if (finalizeTriggered || this.isShuttingDown) return;
+            finalizeTriggered = true;
+            try {
+              await pendingPairCredsSave;
+              await saveCreds();
+            } catch {}
+            const durableDir = this.promoteSecondaryDir(tempDir, cleanPhone);
+            this.addLog(
+              `Pairing temp socket stalled >15s after isNewLogin for +${cleanPhone} — handing off directly to finalize connection.`,
+              'warn'
+            );
+            try {
+              tempSock.ev.removeAllListeners('connection.update');
+              tempSock.ev.removeAllListeners('creds.update');
+              tempSock.ev.removeAllListeners('messages.upsert');
+              tempSock.end(undefined);
+            } catch {}
+            this.finalizeSecondarySessionAfterPairing(durableDir, cleanPhone, 'Pairing Code', {
+              isRestore: false,
+            }).catch(() => {});
+          }, 15_000);
+          if (pairPostLoginWatchdog.unref) pairPostLoginWatchdog.unref();
+        }
       }
       if (u.connection === 'open') {
+        clearPairWatchdogs();
         pairAccepted = true;
         pairSessionEntry.pairAccepted = true;
         try {
@@ -17671,6 +17783,7 @@ class WhatsAppService {
           this.addLog(`Post-pair welcome/auto-join notice: ${err?.message}`, 'warn');
         }
       } else if (u.connection === 'close') {
+        clearPairWatchdogs();
         const statusCode = (u.lastDisconnect?.error as any)?.output?.statusCode;
         const shouldFinalize = shouldFinalizePairedSessionOnClose({
           statusCode,

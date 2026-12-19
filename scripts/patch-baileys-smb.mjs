@@ -928,3 +928,189 @@ if (fs.existsSync(messagesRecvPath)) {
   }
 }
 
+// 13. Patch Baileys Socket/socket.js so sendPassiveIq('active') has a bounded 10s timeout and
+//     digestKeyBundle() runs non-blocking AFTER connection:'open' instead of delaying login open.
+if (fs.existsSync(socketPath)) {
+  let socketSuccessSrc = fs.readFileSync(socketPath, 'utf-8');
+  if (socketSuccessSrc.includes('__ALIX_NONBLOCKING_CB_SUCCESS__')) {
+    console.log('[patch-baileys-smb] Baileys non-blocking CB:success patch already applied.');
+  } else {
+    const oldPassiveFn = `    const sendPassiveIq = (tag) => query({
+        tag: 'iq',
+        attrs: {
+            to: S_WHATSAPP_NET,
+            xmlns: 'passive',
+            type: 'set'
+        },
+        content: [{ tag, attrs: {} }]
+    });`;
+    const newPassiveFn = `    const sendPassiveIq = (tag, timeoutMs = 10000) => query({
+        tag: 'iq',
+        attrs: {
+            to: S_WHATSAPP_NET,
+            xmlns: 'passive',
+            type: 'set'
+        },
+        content: [{ tag, attrs: {} }]
+    }, timeoutMs);`;
+
+    const oldDigestBlock = `            await sendPassiveIq('active');
+            // After successful login, validate our key-bundle against server
+            try {
+                await digestKeyBundle();
+            }
+            catch (e) {
+                logger.warn({ e }, 'failed to run digest after login');
+            }`;
+    const newDigestBlock = `            // __ALIX_NONBLOCKING_CB_SUCCESS__
+            await sendPassiveIq('active', 10000);
+            // Run key-bundle digest non-blocking so slow servers never delay connection:'open'
+            void digestKeyBundle().catch((e) => {
+                logger.warn({ e }, 'failed to run digest after login');
+            });`;
+
+    if (socketSuccessSrc.includes(oldPassiveFn) && socketSuccessSrc.includes(oldDigestBlock)) {
+      socketSuccessSrc = socketSuccessSrc
+        .replace(oldPassiveFn, newPassiveFn)
+        .replace(oldDigestBlock, newDigestBlock);
+      fs.writeFileSync(socketPath, socketSuccessSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys non-blocking CB:success & bounded passive IQ patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected socket.js CB:success pattern not found; skipping.');
+    }
+  }
+}
+
+// 14. Patch Baileys Socket/chats.js resyncAppState so it uses an isolated mutex key (never
+//     deadlocking incoming APP_STATE_SYNC_KEY_SHARE transactions keyed by creds.me.id) and
+//     bounds each w:sync:app:state IQ to 12s instead of inheriting 45-60s defaultQueryTimeoutMs.
+const chatsPath = path.resolve(
+  process.cwd(),
+  'node_modules',
+  '@whiskeysockets',
+  'baileys',
+  'lib',
+  'Socket',
+  'chats.js'
+);
+
+if (fs.existsSync(chatsPath)) {
+  let chatsSrc = fs.readFileSync(chatsPath, 'utf-8');
+  if (chatsSrc.includes('__ALIX_BOUNDED_RESYNC_APP_STATE__')) {
+    console.log('[patch-baileys-smb] Baileys bounded resyncAppState & isolated mutex patch already applied.');
+  } else {
+    const oldResyncQuery = `                const result = await query({
+                    tag: 'iq',
+                    attrs: {
+                        to: S_WHATSAPP_NET,
+                        xmlns: 'w:sync:app:state',
+                        type: 'set'
+                    },
+                    content: [
+                        {
+                            tag: 'sync',
+                            attrs: {},
+                            content: nodes
+                        }
+                    ]
+                });`;
+    const newResyncQuery = `                // __ALIX_BOUNDED_RESYNC_APP_STATE__
+                const result = await query({
+                    tag: 'iq',
+                    attrs: {
+                        to: S_WHATSAPP_NET,
+                        xmlns: 'w:sync:app:state',
+                        type: 'set'
+                    },
+                    content: [
+                        {
+                            tag: 'sync',
+                            attrs: {},
+                            content: nodes
+                        }
+                    ]
+                }, 12000);`;
+
+    const oldResyncTxKey = `        }, authState?.creds?.me?.id || 'resync-app-state');`;
+    const newResyncTxKey = `        }, 'resync-app-state');`;
+
+    if (chatsSrc.includes(oldResyncQuery) && chatsSrc.includes(oldResyncTxKey)) {
+      chatsSrc = chatsSrc
+        .replace(oldResyncQuery, newResyncQuery)
+        .replace(oldResyncTxKey, newResyncTxKey);
+      fs.writeFileSync(chatsPath, chatsSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys bounded resyncAppState (12s) & isolated mutex patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected chats.js resyncAppState pattern not found; skipping.');
+    }
+  }
+}
+
+// 15. Patch Baileys Utils/history.js so slow/failing INITIAL_BOOTSTRAP downloads cannot hang
+//     messageMutex indefinitely and starve APP_STATE_SYNC_KEY_SHARE (which freezes "Logging in...").
+const historyPath = path.resolve(
+  process.cwd(),
+  'node_modules',
+  '@whiskeysockets',
+  'baileys',
+  'lib',
+  'Utils',
+  'history.js'
+);
+
+if (fs.existsSync(historyPath)) {
+  let historySrc = fs.readFileSync(historyPath, 'utf-8');
+  if (historySrc.includes('__ALIX_SAFE_HISTORY_SYNC__')) {
+    console.log('[patch-baileys-smb] Baileys safe bounded history sync patch already applied.');
+  } else {
+    const oldHistoryFn = `export const downloadAndProcessHistorySyncNotification = async (msg, options, logger) => {
+    let historyMsg;
+    if (msg.initialHistBootstrapInlinePayload) {
+        historyMsg = proto.HistorySync.decode(await inflatePromise(msg.initialHistBootstrapInlinePayload));
+    }
+    else {
+        historyMsg = await downloadHistory(msg, options);
+    }
+    return processHistoryMessage(historyMsg, logger);
+};`;
+    const newHistoryFn = `export const downloadAndProcessHistorySyncNotification = async (msg, options, logger) => {
+    // __ALIX_SAFE_HISTORY_SYNC__
+    try {
+        let historyMsg;
+        if (msg?.initialHistBootstrapInlinePayload) {
+            historyMsg = proto.HistorySync.decode(await inflatePromise(msg.initialHistBootstrapInlinePayload));
+        }
+        else {
+            historyMsg = await Promise.race([
+                downloadHistory(msg, options),
+                new Promise((_, reject) => {
+                    const __t = setTimeout(() => reject(new Error('history_sync_download_timeout')), 10000);
+                    if (typeof __t?.unref === 'function') __t.unref();
+                })
+            ]);
+        }
+        return processHistoryMessage(historyMsg, logger);
+    }
+    catch (err) {
+        logger?.warn?.({ err: err?.message, syncType: msg?.syncType }, 'history sync skipped after timeout/error to keep login responsive');
+        return {
+            chats: [],
+            contacts: [],
+            messages: [],
+            lidPnMappings: [],
+            pastParticipants: [],
+            syncType: msg?.syncType,
+            progress: msg?.progress
+        };
+    }
+};`;
+
+    if (historySrc.includes(oldHistoryFn)) {
+      historySrc = historySrc.replace(oldHistoryFn, newHistoryFn);
+      fs.writeFileSync(historyPath, historySrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys safe bounded history sync (10s) patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected history.js downloadAndProcessHistorySyncNotification pattern not found; skipping.');
+    }
+  }
+}
