@@ -2351,7 +2351,7 @@ export function evaluatePreOpenLoginRecovery(
         action: 'retry',
         nextCompanionMode: alignedAndroidMode,
         switchedToChrome: false,
-        retryDelayMs: input.stalledConnecting || input.statusCode === 401 ? 450 : 950,
+        retryDelayMs: input.stalledConnecting || input.statusCode === 401 ? 150 : 750,
         preserveFreshLoginSync,
         reason: 'preopen_retry_preserve_android',
       };
@@ -2367,7 +2367,7 @@ export function evaluatePreOpenLoginRecovery(
       action: 'retry',
       nextCompanionMode: 'chrome',
       switchedToChrome: true,
-      retryDelayMs: fastFallback ? 350 : 1200,
+      retryDelayMs: fastFallback ? 150 : 800,
       preserveFreshLoginSync,
       reason: 'fallback_chrome_on_stall_or_error',
     };
@@ -2483,6 +2483,33 @@ export function shouldRecoverPostPair401OnTempSocket(params: {
     nextCompanionMode: 'chrome',
     reason: 'fallback_chrome_401',
   };
+}
+
+/**
+ * Automatically switches a retrying Personal/Simple WhatsApp (`android`) pairing code
+ * attempt to canonical Chrome Web (`chrome`) when the same phone number recently hit a
+ * pre-`pair-success` stall or rejection on `Platform.ANDROID`. Leaves WhatsApp Business
+ * (`smb_android`) and fresh numbers untouched so native `.vv` works whenever supported.
+ */
+export function shouldBypassAndroidOnPairingRetry(params: {
+  requestedMode: PairingCompanionIdentity;
+  lastAndroidPairFailureAt?: number | null;
+  now?: number;
+  ttlMs?: number;
+}): PairingCompanionIdentity {
+  if (params.requestedMode !== 'android') {
+    return params.requestedMode;
+  }
+  const failedAt = Number(params.lastAndroidPairFailureAt || 0);
+  if (!Number.isFinite(failedAt) || failedAt <= 0) {
+    return params.requestedMode;
+  }
+  const now = Number(params.now ?? Date.now());
+  const ttlMs = Number(params.ttlMs ?? 5 * 60 * 1000);
+  if (now - failedAt >= 0 && now - failedAt < ttlMs) {
+    return 'chrome';
+  }
+  return params.requestedMode;
 }
 
 export function evaluateInitialAppStateSyncAction(params: {

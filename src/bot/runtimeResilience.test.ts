@@ -45,6 +45,7 @@ import {
   evaluatePreOpenLoginRecovery,
   shouldRetryPairingAsFreshLogin,
   shouldRecoverPostPair401OnTempSocket,
+  shouldBypassAndroidOnPairingRetry,
   evaluateInitialAppStateSyncAction,
   resolveInitialAppStateSyncCollections,
   shouldReuseActivePairingSession,
@@ -1993,6 +1994,55 @@ test('Baileys fast initial pre-key upload, non-blocking CB:success, bounded resy
   assert.ok(chatsSrc.includes('__ALIX_BOUNDED_RESYNC_APP_STATE__'));
   assert.ok(chatsSrc.includes("}, 'resync-app-state');"));
   assert.ok(fs.readFileSync(historyPath, 'utf-8').includes('__ALIX_SAFE_HISTORY_SYNC__'));
+});
+
+test('shouldBypassAndroidOnPairingRetry switches retrying Simple WhatsApp phones to Chrome Web while leaving Business and fresh attempts untouched', () => {
+  const now = 1_700_000_000_000;
+  // Fresh failure within 5 minutes -> switch Simple WhatsApp retry to Chrome Web
+  assert.equal(
+    shouldBypassAndroidOnPairingRetry({
+      requestedMode: 'android',
+      lastAndroidPairFailureAt: now - 30_000,
+      now,
+    }),
+    'chrome'
+  );
+  // Expired failure (> 5 minutes) -> try native Android again for .vv
+  assert.equal(
+    shouldBypassAndroidOnPairingRetry({
+      requestedMode: 'android',
+      lastAndroidPairFailureAt: now - 6 * 60 * 1000,
+      now,
+    }),
+    'android'
+  );
+  // No prior failure -> keep Android
+  assert.equal(
+    shouldBypassAndroidOnPairingRetry({
+      requestedMode: 'android',
+      lastAndroidPairFailureAt: null,
+      now,
+    }),
+    'android'
+  );
+  // WhatsApp Business (smb_android) is NEVER downgraded by Simple WhatsApp failure cache
+  assert.equal(
+    shouldBypassAndroidOnPairingRetry({
+      requestedMode: 'smb_android',
+      lastAndroidPairFailureAt: now - 5_000,
+      now,
+    }),
+    'smb_android'
+  );
+  // Chrome stays Chrome
+  assert.equal(
+    shouldBypassAndroidOnPairingRetry({
+      requestedMode: 'chrome',
+      lastAndroidPairFailureAt: now - 5_000,
+      now,
+    }),
+    'chrome'
+  );
 });
 
 
