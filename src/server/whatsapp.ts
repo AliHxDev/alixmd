@@ -2663,12 +2663,9 @@ class WhatsAppService {
       }
 
       // 2. Supabase Permanent Restore (Lightweight Per-Row Store for ALL Sessions, Bot Creator Accounts & Settings):
-      //    Start sessions download in parallel, but resolve & apply tiny bot_settings, commands_snapshot,
-      //    auto_joins, and cluster_worker_urls FIRST so Admin Panel never stalls behind 60+ WhatsApp sessions!
+      //    Load tiny bot_settings, commands_snapshot, auto_joins, and cluster_worker_urls FIRST so a cold/micro
+      //    Supabase Free Tier database never gets slammed with 4 concurrent heavy queries on boot.
       let earlyNodeScope = this.getSupabaseNodeScope();
-      const sbSessionsStartupPromise = isSupabaseVaultConfigured()
-        ? supabaseVault.pullNodeSessions(earlyNodeScope).catch(() => null)
-        : Promise.resolve(null);
       const [pulledSbServers, sbBotStateRes] = isSupabaseVaultConfigured()
         ? await Promise.all([
             supabaseVault.pullClusterServers().catch(() => null),
@@ -2679,6 +2676,11 @@ class WhatsAppService {
       if (sbBotStateRes?.ok) {
         this.supabaseStatePullVerified = true;
       }
+      const sbMetadataReachable = Boolean(pulledSbServers?.ok || sbBotStateRes?.ok);
+      const sbSessionsStartupPromise =
+        isSupabaseVaultConfigured() && sbMetadataReachable
+          ? supabaseVault.pullNodeSessions(earlyNodeScope).catch(() => null)
+          : Promise.resolve(null);
 
       // Fast-path restore for bot_settings, commands_snapshot, auto_joins & cluster_worker_urls (~150ms)
       try {
@@ -2792,6 +2794,7 @@ class WhatsAppService {
       let initialSbNodeSessionsRes = await sbSessionsStartupPromise;
       if (
         isSupabaseVaultConfigured() &&
+        sbMetadataReachable &&
         !isExplicitWorker &&
         earlyNodeScope !== 'primary' &&
         (!initialSbNodeSessionsRes?.ok || Object.keys(initialSbNodeSessionsRes.sessions || {}).length === 0)
@@ -3279,9 +3282,10 @@ class WhatsAppService {
       const pendingBotAccountsTask = (async (): Promise<{ ok: boolean; userCount: number } | null> => {
         let localSummary: { ok: boolean; userCount: number } | null = null;
         try {
-          let pulledSbAccounts = isSupabaseVaultConfigured()
-            ? await supabaseVault.pullBotAccounts().catch(() => null)
-            : null;
+          let pulledSbAccounts =
+            isSupabaseVaultConfigured() && sbMetadataReachable
+              ? await supabaseVault.pullBotAccounts().catch(() => null)
+              : null;
           if (pulledSbAccounts) {
             localSummary = {
               ok: Boolean(pulledSbAccounts.ok),
@@ -3877,7 +3881,7 @@ class WhatsAppService {
       return;
     }
 
-    const backoffDelays = [5_000, 10_000, 15_000, 30_000, 60_000, 60_000, 60_000, 60_000];
+    const backoffDelays = [10_000, 20_000, 30_000, 60_000, 60_000, 60_000, 60_000, 60_000];
     const delayMs = backoffDelays[Math.min(this.cloudVaultRecoveryAttempts, backoffDelays.length - 1)];
     this.cloudVaultRecoveryAttempts++;
 
@@ -3892,12 +3896,24 @@ class WhatsAppService {
 
       try {
         const nodeScope = this.getSupabaseNodeScope();
-        const [sbBotState, sbSessions, sbAcc, sbSrv] = await Promise.all([
-          !sessionCloudSync.isWorkerNode() ? supabaseVault.pullAllBotStateRows().catch(() => null) : Promise.resolve(null),
-          supabaseVault.pullNodeSessions(nodeScope).catch(() => null),
-          !sessionCloudSync.isWorkerNode() ? supabaseVault.pullBotAccounts().catch(() => null) : Promise.resolve(null),
-          !sessionCloudSync.isWorkerNode() ? supabaseVault.pullClusterServers().catch(() => null) : Promise.resolve(null),
-        ]);
+        const isWorker = sessionCloudSync.isWorkerNode();
+        let sbBotState: Awaited<ReturnType<typeof supabaseVault.pullAllBotStateRows>> | null = null;
+        let sbSrv: Awaited<ReturnType<typeof supabaseVault.pullClusterServers>> | null = null;
+
+        // Probe lightweight metadata FIRST so a waking/overloaded Supabase Postgres isn't flooded with heavy session/account pulls
+        if (!isWorker) {
+          [sbBotState, sbSrv] = await Promise.all([
+            supabaseVault.pullAllBotStateRows().catch(() => null),
+            supabaseVault.pullClusterServers().catch(() => null),
+          ]);
+          if (!sbBotState?.ok && !sbSrv?.ok) {
+            this.scheduleCloudVaultStartupRecovery();
+            return;
+          }
+        }
+
+        const sbSessions = await supabaseVault.pullNodeSessions(nodeScope).catch(() => null);
+        const sbAcc = !isWorker ? await supabaseVault.pullBotAccounts().catch(() => null) : null;
 
         if (supabaseVault.didLastPullFail()) {
           this.scheduleCloudVaultStartupRecovery();

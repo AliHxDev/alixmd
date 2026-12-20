@@ -2256,7 +2256,7 @@ export class SupabaseHybridVault {
     }
 
     if (!connected && hasRest) {
-      const probeOpts = { timeoutMs: 5_000, fallbackTimeoutMs: 9_000 };
+      const probeOpts = { timeoutMs: 4_500, fallbackTimeoutMs: 7_500 };
       const [accSettled, srvSettled] = await Promise.allSettled([
         this.restRequest<Array<{ user_count?: number }>>(
           cfg,
@@ -2348,27 +2348,57 @@ export class SupabaseHybridVault {
               );
             }
           } catch (gwErr) {
-            // /rest/v1/ with a valid key asks PostgREST to introspect Postgres (can hang if DB is paused/busy).
-            // Run a fast edge-only check (no apikey -> Kong responds immediately without touching Postgres).
-            let edgeReachable = false;
+            // /rest/v1/ with a valid key asks PostgREST to introspect Postgres (can hang if DB is paused/overloaded).
+            // First check /auth/v1/health WITH the user's apikey (GoTrue does not hit PostgREST),
+            // then fall back to a no-key edge ping to separate Kong reachability from Postgres/PostgREST hangs.
+            let authHealthStatus: number | null = null;
+            let authHealthBody = '';
             try {
-              const edgeRes = await fetchSupabaseViaNodeHttp(
+              const authRes = await fetchSupabaseViaNodeHttp(
                 `${cfg.restUrl}/auth/v1/health`,
-                { method: 'GET' },
-                { timeoutMs: 3_500, family: 4 }
+                {
+                  method: 'GET',
+                  headers: buildSupabaseRestHeaders(cfg.serviceRoleKey!, undefined, {
+                    includeContentType: false,
+                  }),
+                },
+                { timeoutMs: 3_000, family: 4 }
               );
-              edgeReachable = edgeRes.status > 0;
+              authHealthStatus = authRes.status;
+              authHealthBody = authRes.text;
             } catch {
-              edgeReachable = false;
+              authHealthStatus = null;
             }
-            if (edgeReachable) {
+
+            if (authHealthStatus === 401 || authHealthStatus === 403) {
+              probeErr = new Error(formatSupabaseRestError(authHealthStatus, authHealthBody, cfg.serviceRoleKey));
+            } else if (authHealthStatus !== null && authHealthStatus >= 200 && authHealthStatus < 300) {
               probeErr = new Error(
-                `Supabase edge (${cfg.hostLabel || 'host'}) IS reachable, but Postgres/PostgREST timed out — project may be paused, waking up, or overloaded. Check Supabase Dashboard.`
+                `Supabase Auth/Edge is healthy & key is valid, but Postgres/PostgREST timed out — restart DB or check Disk IO in Supabase Dashboard.`
               );
             } else {
-              probeErr = new Error(
-                `Connection to ${cfg.hostLabel || 'Supabase'} timed out from server (${sanitizeSupabaseError(gwErr)}).`
-              );
+              let edgeReachable = authHealthStatus !== null && authHealthStatus > 0;
+              if (!edgeReachable) {
+                try {
+                  const edgeRes = await fetchSupabaseViaNodeHttp(
+                    `${cfg.restUrl}/auth/v1/health`,
+                    { method: 'GET' },
+                    { timeoutMs: 2_500, family: 4 }
+                  );
+                  edgeReachable = edgeRes.status > 0;
+                } catch {
+                  edgeReachable = false;
+                }
+              }
+              if (edgeReachable) {
+                probeErr = new Error(
+                  `Supabase edge (${cfg.hostLabel || 'host'}) IS reachable, but Postgres/PostgREST timed out — project may be paused, waking up, or overloaded. Check Supabase Dashboard.`
+                );
+              } else {
+                probeErr = new Error(
+                  `Connection to ${cfg.hostLabel || 'Supabase'} timed out from server (${sanitizeSupabaseError(gwErr)}).`
+                );
+              }
             }
           }
         } else {

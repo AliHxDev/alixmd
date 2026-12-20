@@ -1358,16 +1358,22 @@ test('resolveSupabaseIpv4Addresses skips literals/localhost and fetchSupabaseVia
   }
 });
 
-test('fetchSupabaseViaNodeHttp sends User-Agent and testConnection distinguishes reachable Kong edge from hung Postgres/PostgREST', async () => {
+test('fetchSupabaseViaNodeHttp sends User-Agent and testConnection distinguishes Auth 200 healthy edge vs 401 bad key when PostgREST times out', async () => {
   const http = await import('node:http');
   const { fetchSupabaseViaNodeHttp } = await import('./supabaseVault');
 
   let receivedUserAgent = '';
+  let authHealthMode: '200' | '401' = '200';
   const edgeOnlyServer = http.createServer((req, res) => {
     receivedUserAgent = String(req.headers['user-agent'] || '');
     if (req.url === '/auth/v1/health') {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end('{"message":"No API key found in request"}');
+      if (authHealthMode === '401') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end('{"message":"Invalid API key"}');
+      } else {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"name":"GoTrue","version":"2.0"}');
+      }
       return;
     }
     // Simulate PostgREST hanging on both table queries and /rest/v1/ OpenAPI schema introspection
@@ -1389,7 +1395,7 @@ test('fetchSupabaseViaNodeHttp sends User-Agent and testConnection distinguishes
       { method: 'GET' },
       { connectIp: '127.0.0.1', timeoutMs: 2500 }
     );
-    assert.equal(directRes.status, 401);
+    assert.equal(directRes.status, 200);
     assert.ok(receivedUserAgent.includes('AliXBot-Server'), `Expected AliXBot-Server User-Agent, got: ${receivedUserAgent}`);
 
     const svc = new SupabaseHybridVault();
@@ -1398,16 +1404,29 @@ test('fetchSupabaseViaNodeHttp sends User-Agent and testConnection distinguishes
       err.name = 'TimeoutError';
       throw err;
     };
-    const probe = await svc.testConnection({
+
+    authHealthMode = '200';
+    const healthyAuthProbe = await svc.testConnection({
       SUPABASE_URL: baseUrl,
       SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_edge_test',
     } as unknown as NodeJS.ProcessEnv);
-
-    assert.equal(probe.connected, false);
+    assert.equal(healthyAuthProbe.connected, false);
     assert.equal(
-      probe.lastError?.includes('IS reachable, but Postgres/PostgREST timed out'),
+      healthyAuthProbe.lastError?.includes('Supabase Auth/Edge is healthy & key is valid, but Postgres/PostgREST timed out'),
       true,
-      `Expected edge-reachable Postgres timeout message, got: ${probe.lastError}`
+      `Expected healthy Auth + PostgREST timeout diagnostic, got: ${healthyAuthProbe.lastError}`
+    );
+
+    authHealthMode = '401';
+    const badKeyProbe = await svc.testConnection({
+      SUPABASE_URL: baseUrl,
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_bad_key',
+    } as unknown as NodeJS.ProcessEnv);
+    assert.equal(badKeyProbe.connected, false);
+    assert.equal(
+      badKeyProbe.lastError?.includes('HTTP 401'),
+      true,
+      `Expected HTTP 401 diagnostic, got: ${badKeyProbe.lastError}`
     );
   } finally {
     edgeOnlyServer.close();
