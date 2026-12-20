@@ -3877,7 +3877,7 @@ class WhatsAppService {
       return;
     }
 
-    const backoffDelays = [2_000, 4_000, 8_000, 15_000, 30_000, 60_000, 60_000, 60_000];
+    const backoffDelays = [5_000, 10_000, 15_000, 30_000, 60_000, 60_000, 60_000, 60_000];
     const delayMs = backoffDelays[Math.min(this.cloudVaultRecoveryAttempts, backoffDelays.length - 1)];
     this.cloudVaultRecoveryAttempts++;
 

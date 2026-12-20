@@ -1634,11 +1634,48 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
   }
 });
 
+// Guard Supabase probe calls so Heroku's 30s router (H12) never drops admin requests with "Failed to fetch"
+async function probeSupabaseWithDeadline(deadlineMs = 26_000) {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      supabaseVault.testConnection(process.env),
+      new Promise<ReturnType<typeof supabaseVault.getStatus> & {
+        connected: boolean;
+        latencyMs: number;
+        accountCount: number;
+        serverCount: number;
+        tablesReady: boolean;
+        setupSql: string;
+      }>((resolve) => {
+        timer = setTimeout(() => {
+          const st = supabaseVault.getStatus(process.env);
+          resolve({
+            ...st,
+            connected: false,
+            latencyMs: deadlineMs,
+            accountCount: 0,
+            serverCount: 0,
+            tablesReady: false,
+            lastError:
+              st.lastError ||
+              `Supabase connection check exceeded ${Math.round(deadlineMs / 1000)}s deadline. Check Supabase Dashboard (project may be paused or slow).`,
+            setupSql: SUPABASE_SETUP_SQL,
+          });
+        }, deadlineMs);
+        if (timer.unref) timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // Admin Panel Supabase Permanent Storage configuration & health endpoints
 apiRouter.get('/admin/supabase/config', requireAdminAuth, async (_req: Request, res: Response) => {
   try {
     const config = getMaskedRuntimeSupabaseConfig(process.env);
-    const health = await supabaseVault.testConnection(process.env);
+    const health = await probeSupabaseWithDeadline(26_000);
     res.json({
       success: true,
       data: {
@@ -1667,7 +1704,7 @@ apiRouter.post('/admin/supabase/config', requireAdminAuth, async (req: Request, 
     }
 
     await supabaseVault.resetForReconfiguration();
-    const health = await supabaseVault.testConnection(process.env);
+    const health = await probeSupabaseWithDeadline(26_000);
     const config = getMaskedRuntimeSupabaseConfig(process.env);
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     const syncingInBackground = Boolean(health.connected && health.tablesReady);
@@ -1736,7 +1773,7 @@ apiRouter.delete('/admin/supabase/config', requireAdminAuth, async (req: Request
   try {
     clearRuntimeSupabaseConfig();
     await supabaseVault.resetForReconfiguration();
-    const health = await supabaseVault.testConnection(process.env);
+    const health = await probeSupabaseWithDeadline(26_000);
     const config = getMaskedRuntimeSupabaseConfig(process.env);
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('SUPABASE_CONFIG_CLEARED', 'Removed custom Admin Panel Supabase configuration', ip);
@@ -1765,7 +1802,7 @@ apiRouter.get('/admin/supabase/schema.sql', requireAdminAuth, (_req: Request, re
 // Supabase Permanent Storage live diagnostic probe for Admin Console
 apiRouter.get('/admin/cluster/supabase-status', requireAdminAuth, async (_req: Request, res: Response) => {
   try {
-    const health = await supabaseVault.testConnection(process.env);
+    const health = await probeSupabaseWithDeadline(26_000);
     res.json({
       success: true,
       data: {

@@ -1358,4 +1358,60 @@ test('resolveSupabaseIpv4Addresses skips literals/localhost and fetchSupabaseVia
   }
 });
 
+test('fetchSupabaseViaNodeHttp sends User-Agent and testConnection distinguishes reachable Kong edge from hung Postgres/PostgREST', async () => {
+  const http = await import('node:http');
+  const { fetchSupabaseViaNodeHttp } = await import('./supabaseVault');
+
+  let receivedUserAgent = '';
+  const edgeOnlyServer = http.createServer((req, res) => {
+    receivedUserAgent = String(req.headers['user-agent'] || '');
+    if (req.url === '/auth/v1/health') {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end('{"message":"No API key found in request"}');
+      return;
+    }
+    // Simulate PostgREST hanging on both table queries and /rest/v1/ OpenAPI schema introspection
+    setTimeout(() => {
+      if (!res.headersSent) {
+        res.writeHead(504);
+        res.end('timeout');
+      }
+    }, 10_000).unref?.();
+  });
+
+  await new Promise<void>((resolve) => edgeOnlyServer.listen(0, '127.0.0.1', resolve));
+  const addr = edgeOnlyServer.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const directRes = await fetchSupabaseViaNodeHttp(
+      `${baseUrl}/auth/v1/health`,
+      { method: 'GET' },
+      { connectIp: '127.0.0.1', timeoutMs: 2500 }
+    );
+    assert.equal(directRes.status, 401);
+    assert.ok(receivedUserAgent.includes('AliXBot-Server'), `Expected AliXBot-Server User-Agent, got: ${receivedUserAgent}`);
+
+    const svc = new SupabaseHybridVault();
+    (svc as any).restRequest = async () => {
+      const err = new Error('The operation was aborted due to timeout');
+      err.name = 'TimeoutError';
+      throw err;
+    };
+    const probe = await svc.testConnection({
+      SUPABASE_URL: baseUrl,
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_edge_test',
+    } as unknown as NodeJS.ProcessEnv);
+
+    assert.equal(probe.connected, false);
+    assert.equal(
+      probe.lastError?.includes('IS reachable, but Postgres/PostgREST timed out'),
+      true,
+      `Expected edge-reachable Postgres timeout message, got: ${probe.lastError}`
+    );
+  } finally {
+    edgeOnlyServer.close();
+  }
+});
+
 

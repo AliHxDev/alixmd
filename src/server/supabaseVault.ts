@@ -32,6 +32,9 @@ try {
   if (typeof dns.setDefaultResultOrder === 'function') {
     dns.setDefaultResultOrder('ipv4first');
   }
+  if (typeof (net as any).setDefaultAutoSelectFamily === 'function') {
+    (net as any).setDefaultAutoSelectFamily(false);
+  }
 } catch {}
 import {
   mergeTenantPlatformSnapshotJson,
@@ -439,7 +442,7 @@ export async function resolveSupabaseIpv4Addresses(
 function performSingleNodeHttpRequest(
   parsed: URL,
   init: RequestInit | undefined,
-  options: { timeoutMs: number; family?: 4 | 6; connectIp?: string }
+  options: { timeoutMs: number; family?: 4 | 6; connectIp?: string; abortSignal?: AbortSignal }
 ): Promise<{ ok: boolean; status: number; text: string; headers: Record<string, string> }> {
   return new Promise((resolve, reject) => {
     const isHttps = parsed.protocol === 'https:';
@@ -449,6 +452,7 @@ function performSingleNodeHttpRequest(
     const outHeaders: Record<string, string> = {
       Accept: 'application/json',
       'Accept-Encoding': 'identity',
+      'User-Agent': 'AliXBot-Server/1.0 (Node.js)',
       Connection: 'close',
     };
     if (init?.headers) {
@@ -490,8 +494,32 @@ function performSingleNodeHttpRequest(
     const finishErr = (err: Error) => {
       if (settled) return;
       settled = true;
+      cleanupAbort();
       reject(err);
     };
+
+    let req: http.ClientRequest;
+    const onExternalAbort = () => {
+      clearTimeout(timer);
+      const err: any = new Error('Request cancelled (superseded by faster IPv4 attempt)');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      if (req) req.destroy(err);
+      finishErr(err);
+    };
+    const cleanupAbort = () => {
+      if (options.abortSignal) {
+        options.abortSignal.removeEventListener('abort', onExternalAbort);
+      }
+    };
+
+    if (options.abortSignal?.aborted) {
+      const err: any = new Error('Request cancelled');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      reject(err);
+      return;
+    }
 
     const reqOptions: https.RequestOptions = {
       protocol: parsed.protocol,
@@ -506,7 +534,7 @@ function performSingleNodeHttpRequest(
       ...(isHttps && options.connectIp ? { servername: parsed.hostname } : {}),
     };
 
-    const req = transport.request(reqOptions, (res) => {
+    req = transport.request(reqOptions, (res) => {
       phase = 'reading-body';
       const chunks: Buffer[] = [];
       res.on('data', (chunk) => {
@@ -515,6 +543,7 @@ function performSingleNodeHttpRequest(
       });
       res.on('end', () => {
         clearTimeout(timer);
+        cleanupAbort();
         if (settled) return;
         settled = true;
         const status = res.statusCode || 0;
@@ -536,6 +565,10 @@ function performSingleNodeHttpRequest(
       });
     });
 
+    if (options.abortSignal) {
+      options.abortSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
     req.on('socket', (sock) => {
       sock.on('lookup', () => {
         if (phase === 'dns') phase = 'tcp-connect';
@@ -554,6 +587,7 @@ function performSingleNodeHttpRequest(
       );
       err.name = 'TimeoutError';
       err.code = 'ETIMEDOUT';
+      err.phase = phase;
       return err;
     };
 
@@ -575,6 +609,7 @@ function performSingleNodeHttpRequest(
     });
     req.on('close', () => {
       clearTimeout(timer);
+      cleanupAbort();
     });
 
     if (bodyBuf) {
@@ -616,49 +651,107 @@ export async function fetchSupabaseViaNodeHttp(
     });
   }
 
-  // Non-blocking c-ares DNS lookup (+ 1.1.1.1/8.8.8.8 fallback) bypasses libuv threadpool stalls
-  // and rotates across multiple Cloudflare IPv4 addresses if the first IP stalls on Heroku.
+  // Non-blocking c-ares DNS lookup (+ 1.1.1.1/8.8.8.8 fallback) bypasses libuv threadpool stalls.
+  // Hedge resolved Cloudflare IPv4 addresses concurrently (staggered 150ms) so EVERY IP gets
+  // the FULL timeout budget instead of starving sequential attempts into 3.3s / 1.5s / 1.2s slices.
   const startedAt = Date.now();
+  const dnsBudgetMs = Math.min(1_500, Math.floor(totalTimeoutMs * 0.25));
   const resolvedIps =
     requestedFamily === 4
-      ? await resolveSupabaseIpv4Addresses(parsed.hostname, Math.min(2_000, Math.floor(totalTimeoutMs * 0.35)))
+      ? await resolveSupabaseIpv4Addresses(parsed.hostname, dnsBudgetMs)
       : [];
 
-  const attempts: Array<{ connectIp?: string; family?: 4 | 6 }> = [];
-  for (const ip of resolvedIps.slice(0, 2)) {
-    attempts.push({ connectIp: ip, family: 4 });
-  }
-  // Always keep one OS-default fallback attempt (handles proxy/dual-stack/custom DNS environments)
-  attempts.push({ connectIp: undefined, family: requestedFamily === 4 && resolvedIps.length > 0 ? undefined : requestedFamily });
+  const hedgeIps = resolvedIps.slice(0, 2);
+  const remainingAfterDns = Math.max(1_500, totalTimeoutMs - (Date.now() - startedAt));
 
-  let lastErr: unknown = null;
-  for (let i = 0; i < attempts.length; i++) {
-    const elapsed = Date.now() - startedAt;
-    const remaining = totalTimeoutMs - elapsed;
-    if (remaining < 900 && i > 0) {
-      break;
+  if (hedgeIps.length > 0) {
+    const controllers = hedgeIps.map(() => new AbortController());
+    const errors: Array<{ ip: string; err: unknown }> = [];
+
+    const hedgeResult = await new Promise<
+      | { ok: true; value: { ok: boolean; status: number; text: string; headers: Record<string, string> } }
+      | { ok: false; primaryErr: unknown; allAwaitingHeaders: boolean }
+    >((resolve) => {
+      let settled = false;
+      let finished = 0;
+      const timers: NodeJS.Timeout[] = [];
+
+      const cleanupTimers = () => {
+        for (const t of timers) clearTimeout(t);
+        timers.length = 0;
+      };
+
+      const startAttempt = (idx: number) => {
+        if (settled) return;
+        const ip = hedgeIps[idx];
+        performSingleNodeHttpRequest(parsed, init, {
+          timeoutMs: remainingAfterDns,
+          family: 4,
+          connectIp: ip,
+          abortSignal: controllers[idx].signal,
+        }).then(
+          (res) => {
+            if (settled) return;
+            settled = true;
+            cleanupTimers();
+            controllers.forEach((c, cIdx) => {
+              if (cIdx !== idx) c.abort();
+            });
+            resolve({ ok: true, value: res });
+          },
+          (err) => {
+            if (settled) return;
+            errors.push({ ip, err });
+            finished += 1;
+            if (finished >= hedgeIps.length) {
+              settled = true;
+              cleanupTimers();
+              const allAwaitingHeaders = errors.every((e) => (e.err as any)?.phase === 'awaiting-headers');
+              const primaryErr = errors[0]?.err || err;
+              resolve({ ok: false, primaryErr, allAwaitingHeaders });
+            }
+          }
+        );
+      };
+
+      startAttempt(0);
+      if (hedgeIps.length > 1) {
+        const t = setTimeout(() => startAttempt(1), 150);
+        if (t.unref) t.unref();
+        timers.push(t);
+      }
+    });
+
+    if (hedgeResult.ok) {
+      return hedgeResult.value;
     }
-    const perAttemptBudget =
-      i < attempts.length - 1
-        ? Math.max(1_500, Math.floor(remaining * 0.55))
-        : Math.max(1_200, remaining);
+
+    const leftForOsFallback = totalTimeoutMs - (Date.now() - startedAt);
+    // Only try OS-default fallback when IPv4 hedging failed quickly (e.g. TCP/DNS/network error)
+    // and sufficient budget remains — never overwrite a full-budget awaiting-headers timeout with a 1.2s stub!
+    if (hedgeResult.allAwaitingHeaders || leftForOsFallback < 2_000 || !isSupabaseTimeoutOrNetworkError(hedgeResult.primaryErr)) {
+      throw hedgeResult.primaryErr instanceof Error
+        ? hedgeResult.primaryErr
+        : new Error(`IPv4 HTTPS request timed out after ${remainingAfterDns}ms`);
+    }
+
     try {
       return await performSingleNodeHttpRequest(parsed, init, {
-        timeoutMs: perAttemptBudget,
-        family: attempts[i].family,
-        connectIp: attempts[i].connectIp,
+        timeoutMs: Math.max(1_500, leftForOsFallback),
+        family: undefined,
       });
-    } catch (err) {
-      lastErr = err;
-      if (!isSupabaseTimeoutOrNetworkError(err)) {
-        throw err;
-      }
+    } catch {
+      throw hedgeResult.primaryErr instanceof Error
+        ? hedgeResult.primaryErr
+        : new Error(`IPv4 HTTPS request timed out after ${totalTimeoutMs}ms`);
     }
   }
 
-  throw lastErr instanceof Error
-    ? lastErr
-    : new Error(`IPv4 HTTPS request timed out after ${totalTimeoutMs}ms`);
+  // No c-ares IPv4 addresses resolved: perform single OS-default request with the full remaining budget
+  return await performSingleNodeHttpRequest(parsed, init, {
+    timeoutMs: remainingAfterDns,
+    family: requestedFamily,
+  });
 }
 
 export function isLikelySupabasePostgresUrl(raw: string | undefined | null): boolean {
@@ -2163,7 +2256,7 @@ export class SupabaseHybridVault {
     }
 
     if (!connected && hasRest) {
-      const probeOpts = { timeoutMs: 6_000, fallbackTimeoutMs: 7_500 };
+      const probeOpts = { timeoutMs: 5_000, fallbackTimeoutMs: 9_000 };
       const [accSettled, srvSettled] = await Promise.allSettled([
         this.restRequest<Array<{ user_count?: number }>>(
           cfg,
@@ -2255,9 +2348,28 @@ export class SupabaseHybridVault {
               );
             }
           } catch (gwErr) {
-            probeErr = new Error(
-              `Connection to ${cfg.hostLabel || 'Supabase'} timed out from server over fetch & IPv4 HTTPS (${sanitizeSupabaseError(gwErr)}).`
-            );
+            // /rest/v1/ with a valid key asks PostgREST to introspect Postgres (can hang if DB is paused/busy).
+            // Run a fast edge-only check (no apikey -> Kong responds immediately without touching Postgres).
+            let edgeReachable = false;
+            try {
+              const edgeRes = await fetchSupabaseViaNodeHttp(
+                `${cfg.restUrl}/auth/v1/health`,
+                { method: 'GET' },
+                { timeoutMs: 3_500, family: 4 }
+              );
+              edgeReachable = edgeRes.status > 0;
+            } catch {
+              edgeReachable = false;
+            }
+            if (edgeReachable) {
+              probeErr = new Error(
+                `Supabase edge (${cfg.hostLabel || 'host'}) IS reachable, but Postgres/PostgREST timed out — project may be paused, waking up, or overloaded. Check Supabase Dashboard.`
+              );
+            } else {
+              probeErr = new Error(
+                `Connection to ${cfg.hostLabel || 'Supabase'} timed out from server (${sanitizeSupabaseError(gwErr)}).`
+              );
+            }
           }
         } else {
           probeErr = firstErr;
