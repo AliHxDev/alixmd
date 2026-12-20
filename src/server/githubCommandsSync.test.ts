@@ -7,9 +7,13 @@ import vm from 'node:vm';
 import {
   buildCommandJsFileContent,
   buildGitHubCommandRelPath,
+  computeGitBlobSha,
   deleteCommandFromGitHubAndDisk,
+  hydrateCommandsFromGitHubRepo,
   isCustomSaveableCommand,
+  isGitHubCommandsSyncActive,
   maskGitHubToken,
+  parseCommandHeaderMetadata,
   resolveGitHubCommandsConfig,
   sanitizeCommandFileName,
   sanitizeCommandFolderCategory,
@@ -322,5 +326,119 @@ test('syncCommandToGitHubAndDisk writes locally and reports skippedReason when G
     assert.equal(pausedRes.action, 'skip');
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('hydrateCommandsFromGitHubRepo supports env aliases, skips unchanged files via Git blob SHA, and downloads only missing/updated valid commands', async () => {
+  clearGitHubRepoVaultCaches();
+  assert.equal(
+    isGitHubCommandsSyncActive({}, { GITHUB_LINK: 'https://github.com/myorg/mybot', GITHUB_SECRET_TOKEN: 'ghp_secret_123456' }),
+    true
+  );
+  assert.equal(
+    isGitHubCommandsSyncActive({ github_commands_enabled: 'false' }, { GITHUB_REPO: 'myorg/mybot', GITHUB_TOKEN: 'ghp_secret_123456' }),
+    false
+  );
+
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gh-cmd-hydrate-'));
+  const unchangedCode = 'module.exports = {\n  name: "unchanged",\n  category: "general",\n  async execute() {}\n};\n';
+  const updatedOldCode = 'module.exports = {\n  name: "updated",\n  category: "utility",\n  async execute() { return 1; }\n};\n';
+  const updatedNewCode = 'module.exports = {\n  name: "updated",\n  aliases: ["upd"],\n  category: "utility",\n  description: "Updated plugin",\n  async execute() { return 2; }\n};\n';
+  const missingNewCode = 'module.exports = {\n  name: "freshcmd",\n  aliases: ["fc", "fresh"],\n  category: "ai",\n  description: "Fresh command from GitHub",\n  async execute() { return "ok"; }\n};\n';
+
+  fs.mkdirSync(path.join(tempRoot, 'commands', 'general'), { recursive: true });
+  fs.mkdirSync(path.join(tempRoot, 'commands', 'utility'), { recursive: true });
+  // Write CRLF locally to confirm LF/CRLF mismatch does NOT trigger a redundant download
+  fs.writeFileSync(path.join(tempRoot, 'commands', 'general', 'unchanged.js'), unchangedCode.replace(/\n/g, '\r\n'), 'utf8');
+  fs.writeFileSync(path.join(tempRoot, 'commands', 'utility', 'updated.js'), updatedOldCode, 'utf8');
+
+  const meta = parseCommandHeaderMetadata(missingNewCode, 'commands/ai/freshcmd.js');
+  assert.equal(meta.name, 'freshcmd');
+  assert.equal(meta.aliases, 'fc,fresh');
+  assert.equal(meta.category, 'ai');
+  assert.equal(meta.description, 'Fresh command from GitHub');
+
+  const remoteFiles = new Map<string, string>([
+    ['commands/general/unchanged.js', unchangedCode],
+    ['commands/utility/updated.js', updatedNewCode],
+    ['commands/ai/freshcmd.js', missingNewCode],
+    ['commands/general/broken.js', 'module.exports = { invalid syntax ((( '],
+  ]);
+
+  let treeCalls = 0;
+  const fetchedPaths: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: any) => {
+    const url = String(input);
+    if (/\/repos\/myorg\/mybot$/.test(url)) {
+      return new Response(JSON.stringify({ private: true, default_branch: 'main' }), { status: 200 });
+    }
+    if (/\/git\/trees\/main\?recursive=1/.test(url)) {
+      treeCalls++;
+      return new Response(
+        JSON.stringify({
+          truncated: false,
+          tree: [
+            ...Array.from(remoteFiles.entries()).map(([p, c]) => ({
+              path: p,
+              mode: '100644',
+              type: 'blob',
+              sha: computeGitBlobSha(c),
+            })),
+            // Must be ignored (outside commands/ or traversal)
+            { path: 'src/server/index.js', mode: '100644', type: 'blob', sha: 'deadbeef' },
+            { path: 'commands/../secret.js', mode: '100644', type: 'blob', sha: 'cafebabe' },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    const m = url.match(/\/repos\/myorg\/mybot\/contents\/([^?]+)/);
+    if (m) {
+      const p = decodeURIComponent(m[1]);
+      fetchedPaths.push(p);
+      const c = remoteFiles.get(p);
+      if (c === undefined) return new Response('Not found', { status: 404 });
+      return new Response(
+        JSON.stringify({
+          sha: computeGitBlobSha(c),
+          encoding: 'base64',
+          content: Buffer.from(c, 'utf8').toString('base64'),
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response('Unhandled', { status: 404 });
+  }) as any;
+
+  try {
+    const res = await hydrateCommandsFromGitHubRepo({
+      env: {
+        GITHUB_LINK: 'https://github.com/myorg/mybot',
+        GITHUB_SECRET_TOKEN: 'ghp_secret_123456',
+      },
+      rootDir: tempRoot,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(treeCalls, 1);
+    assert.equal(res.scannedRemote, 4);
+    assert.equal(res.skippedCount, 1);
+    assert.equal(res.hydratedCount, 2);
+    assert.equal(res.failedCount, 1);
+    assert.deepEqual(fetchedPaths.sort(), [
+      'commands/ai/freshcmd.js',
+      'commands/general/broken.js',
+      'commands/utility/updated.js',
+    ]);
+    assert.equal(fs.existsSync(path.join(tempRoot, 'commands/ai/freshcmd.js')), true);
+    assert.equal(fs.existsSync(path.join(tempRoot, 'commands/general/broken.js')), false);
+    assert.equal(
+      fs.readFileSync(path.join(tempRoot, 'commands/utility/updated.js'), 'utf8'),
+      updatedNewCode
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+    clearGitHubRepoVaultCaches();
   }
 });

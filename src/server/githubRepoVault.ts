@@ -158,7 +158,13 @@ export function sanitizeGitHubBranch(rawBranch: string | undefined | null): stri
 
 export function resolveGitHubRepoToken(env: NodeJS.ProcessEnv = process.env): string {
   return stripEnvQuotes(
-    env.GITHUB_BACKUP_TOKEN || env.GITHUB_TOKEN || env.GH_TOKEN || ''
+    env.GITHUB_BACKUP_TOKEN ||
+      env.GITHUB_TOKEN ||
+      env.GH_TOKEN ||
+      env.GITHUB_SECRET_TOKEN ||
+      env.GITHUB_ACCESS_TOKEN ||
+      env.GITHUB_PAT ||
+      ''
   ).replace(/^Bearer\s+/i, '');
 }
 
@@ -921,6 +927,81 @@ export async function testGitHubRepoVaultConnection(
       manifest: null,
       latencyMs: Date.now() - startedAt,
       error: err?.message || 'Could not reach GitHub API',
+    };
+  }
+}
+
+export interface GitHubTreeEntry {
+  path: string;
+  mode: string;
+  type: 'blob' | 'tree' | string;
+  sha: string;
+  size?: number;
+}
+
+export async function githubRepoListTreeWithConfig(
+  rawCfg: GitHubRepoVaultConfig,
+  timeoutMs = 12_000
+): Promise<{
+  ok: boolean;
+  repo: string | null;
+  branch: string;
+  truncated: boolean;
+  entries: GitHubTreeEntry[];
+  error: string | null;
+}> {
+  if (!rawCfg || !rawCfg.token || !rawCfg.repo) {
+    return {
+      ok: false,
+      repo: null,
+      branch: DEFAULT_GITHUB_BACKUP_BRANCH,
+      truncated: false,
+      entries: [],
+      error: 'GitHub repository or token not configured',
+    };
+  }
+  try {
+    const cfg = await resolveOwnerForConfig(rawCfg, timeoutMs);
+    const repoMeta = await ensurePrivateRepoExistsIfAllowed(cfg, timeoutMs);
+    const effectiveBranch = cfg.explicitBranch ? cfg.branch : repoMeta.branch || cfg.branch;
+    const url = `${GITHUB_API_BASE}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/git/trees/${encodeURIComponent(effectiveBranch)}?recursive=1`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: buildGitHubHeaders(cfg.token),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return {
+        ok: false,
+        repo: cfg.fullName,
+        branch: effectiveBranch,
+        truncated: false,
+        entries: [],
+        error: `GitHub tree lookup failed (${res.status}): ${errText.slice(0, 120)}`,
+      };
+    }
+    const json = (await res.json().catch(() => null)) as {
+      tree?: GitHubTreeEntry[];
+      truncated?: boolean;
+    } | null;
+    const entries = Array.isArray(json?.tree) ? json.tree : [];
+    return {
+      ok: true,
+      repo: cfg.fullName,
+      branch: effectiveBranch,
+      truncated: Boolean(json?.truncated),
+      entries,
+      error: null,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      repo: rawCfg.fullName || null,
+      branch: rawCfg.branch,
+      truncated: false,
+      entries: [],
+      error: err?.message || 'GitHub tree request failed',
     };
   }
 }

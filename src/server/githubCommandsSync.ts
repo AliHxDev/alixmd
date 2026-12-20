@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import vm from 'vm';
@@ -5,6 +6,7 @@ import {
   DEFAULT_GITHUB_BACKUP_BRANCH,
   githubRepoDeleteFileWithConfig,
   githubRepoGetFileWithConfig,
+  githubRepoListTreeWithConfig,
   githubRepoPutFileWithConfig,
   parseGitHubRepoSpec,
   resolveGitHubRepoToken,
@@ -296,7 +298,10 @@ export function resolveGitHubCommandsConfig(
     stripWrappingQuotes(env.GITHUB_COMMANDS_ENABLED).toLowerCase() !== 'false';
 
   const envCmdToken = stripWrappingQuotes(
-    env.GITHUB_COMMANDS_TOKEN || env.GITHUB_CODE_TOKEN || ''
+    env.GITHUB_COMMANDS_TOKEN ||
+      env.GITHUB_CODE_TOKEN ||
+      env.GITHUB_COMMANDS_SECRET_TOKEN ||
+      ''
   ).replace(/^Bearer\s+/i, '');
   const settingsToken = stripWrappingQuotes(settings.github_commands_token || '').replace(
     /^Bearer\s+/i,
@@ -317,9 +322,20 @@ export function resolveGitHubCommandsConfig(
     tokenSource = 'env_github';
   }
 
-  const envCmdRepo = stripWrappingQuotes(env.GITHUB_COMMANDS_REPO || env.GITHUB_CODE_REPO || '');
+  const envCmdRepo = stripWrappingQuotes(
+    env.GITHUB_COMMANDS_REPO ||
+      env.GITHUB_CODE_REPO ||
+      env.GITHUB_COMMANDS_REPO_URL ||
+      ''
+  );
   const settingsRepo = stripWrappingQuotes(settings.github_commands_repo || '');
-  const envMainRepo = stripWrappingQuotes(env.GITHUB_REPO || env.GITHUB_REPO_URL || '');
+  const envMainRepo = stripWrappingQuotes(
+    env.GITHUB_REPO ||
+      env.GITHUB_REPO_URL ||
+      env.GITHUB_LINK ||
+      env.GITHUB_REPO_LINK ||
+      ''
+  );
   const envBackupRepo = stripWrappingQuotes(
     env.GITHUB_BACKUP_REPO ||
       env.GITHUB_VAULT_REPO ||
@@ -847,4 +863,206 @@ export async function probeGitHubCommandsRepo(
       error: err?.message || 'Failed to verify GitHub commands repository',
     };
   }
+}
+
+export function isGitHubCommandsSyncActive(
+  settings: Record<string, string> = {},
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  const cfg = resolveGitHubCommandsConfig(settings, env);
+  return Boolean(cfg.configured && cfg.enabled);
+}
+
+export function computeGitBlobSha(content: string | Buffer): string {
+  const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+  const header = Buffer.from(`blob ${buf.length}\0`, 'utf8');
+  return crypto.createHash('sha1').update(header).update(buf).digest('hex');
+}
+
+export function parseCommandHeaderMetadata(
+  code: string,
+  relPath: string
+): { name: string; aliases: string; category: string; description: string; fileName: string } {
+  const parts = String(relPath || '').replace(/\\/g, '/').split('/').filter(Boolean);
+  const fileName = parts[parts.length - 1] || 'command.js';
+  const fallbackCategory = parts.length >= 3 ? sanitizeCommandFolderCategory(parts[1]) : 'general';
+  const fallbackName = sanitizeCommandNameSlug(fileName.replace(/\.js$/i, ''));
+
+  const nameMatch = code.match(/\b(?:name|pattern)\s*:\s*(['"`])([^'"`]+)\1/);
+  const descMatch = code.match(/\bdescription\s*:\s*(['"`])([^'"`]{0,180})\1/);
+  const catMatch = code.match(/\bcategory\s*:\s*(['"`])([^'"`]{1,40})\1/);
+  const aliasMatch = code.match(/\b(?:aliases|alias)\s*:\s*\[([^\]]{0,300})\]/);
+
+  const name = nameMatch ? sanitizeCommandNameSlug(nameMatch[2]) : fallbackName;
+  const category = catMatch ? sanitizeCommandFolderCategory(catMatch[2]) : fallbackCategory;
+  const description = descMatch ? descMatch[2].trim() : `GitHub command .${name}`;
+  let aliases = '';
+  if (aliasMatch) {
+    const found: string[] = [];
+    const itemRe = /(['"`])([^'"`]+)\1/g;
+    let m: RegExpExecArray | null;
+    while ((m = itemRe.exec(aliasMatch[1])) !== null) {
+      const a = m[2].trim().toLowerCase().replace(/^\./, '');
+      if (a && a !== name && !found.includes(a)) found.push(a);
+    }
+    aliases = found.join(',');
+  }
+
+  return { name, aliases, category, description, fileName };
+}
+
+export interface GitHubHydratedCommandFile {
+  relPath: string;
+  category: string;
+  fileName: string;
+  content: string;
+  action: 'added' | 'updated';
+}
+
+export interface GitHubCommandsHydrateResult {
+  configured: boolean;
+  ok: boolean;
+  repo: string | null;
+  branch: string;
+  scannedRemote: number;
+  hydratedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  hydratedFiles: GitHubHydratedCommandFile[];
+  error: string | null;
+}
+
+/**
+ * Lightweight startup hydration: lists GitHub `commands/` in a SINGLE Git Trees API call,
+ * compares remote blob SHAs against local `commands/<category>/*.js` files, and downloads
+ * ONLY missing or updated `.js` command modules to local disk.
+ */
+export async function hydrateCommandsFromGitHubRepo(options?: {
+  settings?: Record<string, string>;
+  env?: NodeJS.ProcessEnv;
+  rootDir?: string;
+  timeoutMs?: number;
+  maxDownloads?: number;
+}): Promise<GitHubCommandsHydrateResult> {
+  const cfg = resolveGitHubCommandsConfig(options?.settings || {}, options?.env || process.env);
+  const vaultCfg = toGitHubCommandsVaultConfig(cfg);
+  if (!vaultCfg || !cfg.enabled) {
+    return {
+      configured: cfg.configured,
+      ok: false,
+      repo: cfg.configured ? cfg.fullName : null,
+      branch: cfg.branch,
+      scannedRemote: 0,
+      hydratedCount: 0,
+      skippedCount: 0,
+      failedCount: 0,
+      hydratedFiles: [],
+      error: null,
+    };
+  }
+
+  const rootDir = options?.rootDir || process.cwd();
+  const timeoutMs = options?.timeoutMs ?? 12_000;
+  const maxDownloads = Math.max(1, options?.maxDownloads ?? 60);
+  const treeRes = await githubRepoListTreeWithConfig(vaultCfg, timeoutMs);
+  if (!treeRes.ok) {
+    return {
+      configured: true,
+      ok: false,
+      repo: treeRes.repo || cfg.fullName,
+      branch: treeRes.branch || cfg.branch,
+      scannedRemote: 0,
+      hydratedCount: 0,
+      skippedCount: 0,
+      failedCount: 0,
+      hydratedFiles: [],
+      error: treeRes.error || 'Failed to inspect GitHub commands/ tree',
+    };
+  }
+
+  const commandsBase = path.resolve(rootDir, 'commands');
+  const safeCmdPathRe = /^commands\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\.js$/;
+  const remoteCmds = treeRes.entries.filter(
+    (e) => e && e.type === 'blob' && typeof e.path === 'string' && safeCmdPathRe.test(e.path) && !e.path.includes('..')
+  );
+
+  let skippedCount = 0;
+  let failedCount = 0;
+  const hydratedFiles: GitHubHydratedCommandFile[] = [];
+  const toDownload: Array<{ relPath: string; remoteSha: string; existedLocally: boolean }> = [];
+
+  for (const entry of remoteCmds) {
+    const absPath = path.resolve(rootDir, entry.path);
+    if (!absPath.startsWith(commandsBase + path.sep)) continue;
+    if (fs.existsSync(absPath)) {
+      try {
+        const localBuf = fs.readFileSync(absPath);
+        const exactSha = computeGitBlobSha(localBuf);
+        if (exactSha === entry.sha) {
+          skippedCount++;
+          continue;
+        }
+        // Tolerate CRLF vs LF checkout differences without triggering downloads
+        const lfText = localBuf.toString('utf8').replace(/\r\n/g, '\n');
+        if (computeGitBlobSha(lfText) === entry.sha) {
+          skippedCount++;
+          continue;
+        }
+        toDownload.push({ relPath: entry.path, remoteSha: entry.sha, existedLocally: true });
+      } catch {
+        toDownload.push({ relPath: entry.path, remoteSha: entry.sha, existedLocally: true });
+      }
+    } else {
+      toDownload.push({ relPath: entry.path, remoteSha: entry.sha, existedLocally: false });
+    }
+  }
+
+  const fetchCfg: GitHubRepoVaultConfig = {
+    ...vaultCfg,
+    branch: treeRes.branch || vaultCfg.branch,
+    explicitBranch: true,
+  };
+
+  for (const item of toDownload.slice(0, maxDownloads)) {
+    try {
+      const fileRes = await githubRepoGetFileWithConfig(item.relPath, fetchCfg, timeoutMs);
+      if (!fileRes.exists || typeof fileRes.content !== 'string' || !fileRes.content.trim()) {
+        failedCount++;
+        continue;
+      }
+      const syntax = verifyGeneratedCommandModuleSyntax(fileRes.content);
+      if (!syntax.valid) {
+        failedCount++;
+        continue;
+      }
+      const saved = writeLocalCommandFile(item.relPath, fileRes.content, rootDir);
+      if (!saved) {
+        failedCount++;
+        continue;
+      }
+      const parts = item.relPath.split('/');
+      hydratedFiles.push({
+        relPath: item.relPath,
+        category: sanitizeCommandFolderCategory(parts[1] || 'general'),
+        fileName: parts[2] || 'command.js',
+        content: fileRes.content,
+        action: item.existedLocally ? 'updated' : 'added',
+      });
+    } catch {
+      failedCount++;
+    }
+  }
+
+  return {
+    configured: true,
+    ok: true,
+    repo: treeRes.repo || cfg.fullName,
+    branch: treeRes.branch || cfg.branch,
+    scannedRemote: remoteCmds.length,
+    hydratedCount: hydratedFiles.length,
+    skippedCount,
+    failedCount,
+    hydratedFiles,
+    error: null,
+  };
 }

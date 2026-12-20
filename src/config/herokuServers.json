@@ -1,0 +1,13 @@
+{
+  "workers": [
+    "https://aligillani-node2-4a2fa6aa2ec0.herokuapp.com",
+    "https://aligillani-node3-94ebf2d946da.herokuapp.com",
+    "https://aligillani-node4-fb8166f19d3f.herokuapp.com",
+    "https://aligillani-node5-011430042a9f.herokuapp.com",
+    "https://aligillani-node6-a0a94def96fa.herokuapp.com",
+    "https://aligillani-node7-5c702bd483a1.herokuapp.com",
+    "https://aligillani-node8-7a6e458be34c.herokuapp.com",
+    "https://aligillani-node9-4653321a0819.herokuapp.com",
+    "https://aligillani-node10-50d1c069ac90.herokuapp.com"
+  ]
+}

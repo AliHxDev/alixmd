@@ -15,6 +15,17 @@ import {
   runWithConcurrency,
   SENDER_BROADCAST_FAST_TIMINGS,
 } from '../utils/senderBroadcast.ts';
+import herokuServersJson from '../config/herokuServers.json' with { type: 'json' };
+
+export const DEFAULT_HEROKU_WORKER_URLS: string[] = Array.isArray(herokuServersJson?.workers)
+  ? herokuServersJson.workers
+      .map((u) => String(u || '').trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  : [];
+
+export function getDefaultHerokuWorkerUrls(selfOrigin?: string | null): string[] {
+  return parseClusterWorkerUrls(DEFAULT_HEROKU_WORKER_URLS.join('\n'), selfOrigin);
+}
 
 export type RamDetectionSource =
   | 'override'
@@ -345,8 +356,10 @@ export function detectServerHardwareProfile(options?: {
 export function parseClusterWorkerUrls(rawInput?: string | null, selfOrigin?: string | null): string[] {
   if (!rawInput || typeof rawInput !== 'string') return [];
   const normalizedSelf = normalizeWorkerBaseUrl(selfOrigin || '');
-  const parts = rawInput
-    .split(/[\r\n,;]+/)
+  // Auto-split concatenated URLs pasted back-to-back like "https://a.herokuapp.com/https://b.herokuapp.com/"
+  const separated = rawInput.replace(/(?<!^)(?<!\/)(?<!\s)(https?:\/\/)/gi, '\n$1').replace(/\/(https?:\/\/)/gi, '/\n$1');
+  const parts = separated
+    .split(/[\r\n,;\s]+/)
     .map((s) => normalizeWorkerBaseUrl(s))
     .filter((s): s is string => Boolean(s));
 
@@ -367,16 +380,21 @@ export function parseClusterWorkerUrls(rawInput?: string | null, selfOrigin?: st
  * Resolves the active raw cluster worker URLs string:
  * - If the Admin Panel has explicitly saved `cluster_worker_urls` in DB (even as "" after deleting all workers),
  *   always honor the DB value so deleted workers are NEVER resurrected from env vars.
- * - Falls back to `process.env.CLUSTER_WORKER_URLS` only when the DB setting has never been saved yet (`undefined`/`null`).
+ * - Falls back to `process.env.CLUSTER_WORKER_URLS` when the DB setting has never been saved yet (`undefined`/`null`).
+ * - Falls back to built-in `src/config/herokuServers.json` defaults when neither DB nor env is set.
  */
 export function resolveEffectiveClusterWorkerUrls(
   dbValue?: string | null,
-  envValue: string | undefined = process.env.CLUSTER_WORKER_URLS
+  envValue: string | undefined = process.env.CLUSTER_WORKER_URLS,
+  fallbackRaw: string = ''
 ): string {
   if (typeof dbValue === 'string') {
     return dbValue.trim();
   }
-  return typeof envValue === 'string' ? envValue.trim() : '';
+  if (typeof envValue === 'string' && envValue.trim()) {
+    return envValue.trim();
+  }
+  return String(fallbackRaw || '').trim();
 }
 
 export function normalizeWorkerBaseUrl(rawUrl: string): string {

@@ -68,7 +68,18 @@ import {
   patchGroupMetadataCache,
   patchGroupMetadataParticipantsCache,
   getCachedProfilePictureUrl,
+  reloadFolderCommandFile,
 } from '../bot/folderCommandExecutor.ts';
+import {
+  hydrateCommandsFromGitHubRepo,
+  isGitHubCommandsSyncActive,
+  parseCommandHeaderMetadata,
+} from './githubCommandsSync.ts';
+import {
+  isGitHubConfigSyncActive,
+  pullBotConfigFromGitHub,
+  pushBotSettingsToGitHub,
+} from './githubConfigSync.ts';
 import {
   cleanSessionPhone,
   createRemoteSessionSocketProxy,
@@ -233,6 +244,7 @@ import {
 } from '../utils/mediaCache.ts';
 import {
   clusterBalancer,
+  getDefaultHerokuWorkerUrls,
   normalizeWorkerBaseUrl,
   parseClusterWorkerUrls,
   resolveEffectiveClusterWorkerUrls,
@@ -2673,17 +2685,36 @@ class WhatsAppService {
         sessionCloudSync.setWorkerNodeFlag(true);
       }
 
-      // 2. Supabase Permanent Restore (Lightweight Per-Row Store for ALL Sessions, Bot Creator Accounts & Settings):
-      //    Load tiny bot_settings, commands_snapshot, auto_joins, and cluster_worker_urls FIRST so a cold/micro
-      //    Supabase Free Tier database never gets slammed with 4 concurrent heavy queries on boot.
+      // 2. Fast GitHub Config + Built-in Heroku Servers + Supabase Permanent Restore:
+      //    Read tiny GitHub config/bot-settings.json & config/heroku-servers.json in parallel
+      //    so settings & servers restore ultra-fast with minimal/zero load on Supabase.
       let earlyNodeScope = this.getSupabaseNodeScope();
-      const [pulledSbServers, sbBotStateRes] = isSupabaseVaultConfigured()
-        ? await Promise.all([
-            supabaseVault.pullClusterServers().catch(() => null),
-            supabaseVault.pullAllBotStateRows().catch(() => null),
-          ])
-        : [null, null];
+      const ghConfigActive = !isExplicitWorker && isGitHubConfigSyncActive(botDb.getSettings(), process.env);
+      const [ghConfigRes, pulledSbServers, sbBotStateRes] = await Promise.all([
+        ghConfigActive
+          ? pullBotConfigFromGitHub(botDb.getSettings(), process.env, 4500).catch(() => null)
+          : Promise.resolve(null),
+        isSupabaseVaultConfigured()
+          ? supabaseVault.pullClusterServers().catch(() => null)
+          : Promise.resolve(null),
+        isSupabaseVaultConfigured()
+          ? supabaseVault.pullAllBotStateRows().catch(() => null)
+          : Promise.resolve(null),
+      ]);
       sbServersStartupRes = pulledSbServers;
+      if (ghConfigRes?.settings) {
+        const appliedGh = botDb.restoreSettingsSnapshot(ghConfigRes.settings.botSettings, {
+          settingTimestamps: ghConfigRes.settings.settingTimestamps,
+          allowUntimestampedOverwrite: true,
+        });
+        if (appliedGh > 0) {
+          invalidateMenuImageCache();
+          reloadRuntimeDatabaseFromBridge();
+          try {
+            keepAliveService.reloadFromDb();
+          } catch {}
+        }
+      }
       if (pulledSbServers?.ok) {
         this.supabaseServersPullVerified = true;
         this.supabaseServersExplicitEmpty = Boolean(pulledSbServers.state?.explicitEmpty);
@@ -2817,8 +2848,43 @@ class WhatsAppService {
             });
           }
         }
+
+        // Apply GitHub `config/heroku-servers.json` if present, otherwise seed built-in 9 Heroku servers
+        // from `src/config/herokuServers.json` immediately on primary nodes (0ms, zero Supabase load).
+        if (!treatAsWorkerFast) {
+          const curAfterMerge = botDb.getSettings();
+          if (ghConfigRes?.servers) {
+            const ghUrls = parseClusterWorkerUrls(
+              ghConfigRes.servers.workers.join('\n'),
+              fastSelfUrl || undefined
+            );
+            const ghTs = ghConfigRes.servers.updatedAt || Date.now();
+            const localWorkersTs = botDb.getSettingTimestamps().cluster_worker_urls || 0;
+            if (ghTs >= localWorkersTs && (ghUrls.length > 0 || ghConfigRes.servers.explicitEmpty)) {
+              if (ghUrls.length > 0) clusterBalancer.recordKnownPeerUrls(ghUrls);
+              botDb.updateSetting('cluster_worker_urls', ghUrls.join('\n'), { timestamp: ghTs });
+              botDb.updateSetting('cluster_load_balancer_strategy', ghConfigRes.servers.strategy, {
+                timestamp: ghTs,
+              });
+              botDb.updateSetting('heroku_defaults_seeded_v1', 'true', { timestamp: ghTs });
+            }
+          } else if (
+            !String(curAfterMerge.cluster_worker_urls || '').trim() &&
+            curAfterMerge.heroku_defaults_seeded_v1 !== 'true' &&
+            !sbServersStartupRes?.state?.explicitEmpty
+          ) {
+            const defaultWorkers = getDefaultHerokuWorkerUrls(fastSelfUrl || undefined);
+            if (defaultWorkers.length > 0) {
+              const nowTs = Date.now();
+              clusterBalancer.recordKnownPeerUrls(defaultWorkers);
+              botDb.updateSetting('cluster_worker_urls', defaultWorkers.join('\n'), { timestamp: nowTs });
+              botDb.updateSetting('heroku_defaults_seeded_v1', 'true', { timestamp: nowTs });
+            }
+          }
+        }
       } catch {}
       this.markFastStateBootstrapReady();
+      void this.hydrateCommandsFromGitHubInBackground();
 
       let initialSbNodeSessionsRes = await sbSessionsStartupPromise;
       if (
@@ -6230,14 +6296,53 @@ class WhatsAppService {
     const runPull = async (): Promise<boolean> => {
       const pullServers = Boolean(options?.force ? wantServers : needServers);
       const pullSettings = Boolean(options?.force ? wantSettings : needSettings);
+      const ghActive = isGitHubConfigSyncActive(botDb.getSettings(), process.env);
+      const ghRes = ghActive
+        ? await pullBotConfigFromGitHub(botDb.getSettings(), process.env, options?.timeoutMs ?? 3500).catch(
+            () => null
+          )
+        : null;
+      const ghCoveredSettings = Boolean(ghRes?.ok && ghRes.settings);
+      const ghCoveredServers = Boolean(ghRes?.ok && ghRes.servers);
+
       const [sbSrv, sbBotState] = await Promise.all([
-        pullServers ? supabaseVault.pullClusterServers().catch(() => null) : Promise.resolve(null),
-        pullSettings ? supabaseVault.pullAllBotStateRows().catch(() => null) : Promise.resolve(null),
+        pullServers && !ghCoveredServers
+          ? supabaseVault.pullClusterServers().catch(() => null)
+          : Promise.resolve(null),
+        pullSettings && !ghCoveredSettings
+          ? supabaseVault.pullAllBotStateRows().catch(() => null)
+          : Promise.resolve(null),
       ]);
 
       let changed = false;
       this.isApplyingVaultRestore = true;
       try {
+        if (ghRes?.settings) {
+          const appliedGh = botDb.restoreSettingsSnapshot(ghRes.settings.botSettings, {
+            settingTimestamps: ghRes.settings.settingTimestamps,
+            allowUntimestampedOverwrite: true,
+          });
+          if (appliedGh > 0) changed = true;
+          this.supabaseStatePullVerified = true;
+        }
+        if (ghRes?.servers) {
+          const ghUrls = parseClusterWorkerUrls(ghRes.servers.workers.join('\n'), selfUrl || undefined);
+          if (ghUrls.length > 0 || ghRes.servers.explicitEmpty) {
+            if (ghUrls.length > 0) clusterBalancer.recordKnownPeerUrls(ghUrls);
+            botDb.updateSetting('cluster_worker_urls', ghUrls.join('\n'), {
+              timestamp: ghRes.servers.updatedAt || Date.now(),
+            });
+            botDb.updateSetting('cluster_load_balancer_strategy', ghRes.servers.strategy, {
+              timestamp: ghRes.servers.updatedAt || Date.now(),
+            });
+            botDb.updateSetting('heroku_defaults_seeded_v1', 'true', {
+              timestamp: ghRes.servers.updatedAt || Date.now(),
+            });
+            this.supabaseServersPullVerified = true;
+            this.supabaseServersExplicitEmpty = Boolean(ghRes.servers.explicitEmpty);
+            changed = true;
+          }
+        }
         if (sbBotState?.ok) {
           this.supabaseStatePullVerified = true;
           if (sbBotState.botSettings?.botSettings && typeof sbBotState.botSettings.botSettings === 'object') {
@@ -6425,19 +6530,30 @@ class WhatsAppService {
         const leanSettings = { ...settingsSnap.botSettings };
         delete leanSettings[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
         const cmdSnap = botDb.getCommandPersistenceSnapshot();
+        const commandsInGitHubOnly = isGitHubCommandsSyncActive(botDb.getSettings(), process.env);
         const autoJoins = botDb.getAutoJoinPersistenceSnapshot();
 
+        // Offload bot settings to GitHub when configured so Supabase stays super fast & light
+        if (commandsInGitHubOnly) {
+          void pushBotSettingsToGitHub(botDb.getSettings(), botDb.getSettingTimestamps(), {
+            env: process.env,
+            timeoutMs: 6000,
+          }).catch(() => {});
+        }
+
         const [ok1, ok2, ok3] = await Promise.all([
-          supabaseVault.upsertBotStateRow('bot_settings', {
-            botSettings: leanSettings,
-            settingTimestamps: settingsSnap.settingTimestamps,
-            ownerUrl: settingsSnap.ownerUrl || null,
-            ownerAppName: settingsSnap.ownerAppName || null,
-            knownWorkerUrls: settingsSnap.knownWorkerUrls || [],
-            updatedAt: Date.now(),
-          }),
+          commandsInGitHubOnly
+            ? Promise.resolve(true)
+            : supabaseVault.upsertBotStateRow('bot_settings', {
+                botSettings: leanSettings,
+                settingTimestamps: settingsSnap.settingTimestamps,
+                ownerUrl: settingsSnap.ownerUrl || null,
+                ownerAppName: settingsSnap.ownerAppName || null,
+                knownWorkerUrls: settingsSnap.knownWorkerUrls || [],
+                updatedAt: Date.now(),
+              }),
           supabaseVault.upsertBotStateRow('commands_snapshot', {
-            customCommands: cmdSnap.customCommands,
+            customCommands: commandsInGitHubOnly ? [] : cmdSnap.customCommands,
             deletedBuiltInCommands: cmdSnap.deletedBuiltInCommands,
             deletedCustomCommands: cmdSnap.deletedCustomCommands,
             deletedCategories: cmdSnap.deletedCategories,
@@ -6486,8 +6602,72 @@ class WhatsAppService {
    * Immediately persists custom/built-in commands & categories to Supabase (`commands_snapshot`)
    * without blocking behind session uploads or aborting on bootstrap settlement.
    */
+  public async hydrateCommandsFromGitHubInBackground(): Promise<number> {
+    if (this.isShuttingDown) return 0;
+    const settings = botDb.getSettings();
+    if (!isGitHubCommandsSyncActive(settings, process.env)) return 0;
+    try {
+      const res = await hydrateCommandsFromGitHubRepo({
+        settings,
+        env: process.env,
+        timeoutMs: 12_000,
+      });
+      if (!res.ok || res.hydratedFiles.length === 0) return 0;
+      let syncedLocal = 0;
+      for (const file of res.hydratedFiles) {
+        reloadFolderCommandFile(file.relPath);
+        const meta = parseCommandHeaderMetadata(file.content, file.relPath);
+        const existing = botDb.getCommandByName(meta.name);
+        if (existing) {
+          if (existing.source_code !== file.content || existing.is_js !== 1) {
+            botDb.updateCommand(existing.id, {
+              description: meta.description || existing.description,
+              category: meta.category || existing.category,
+              aliases: meta.aliases || existing.aliases,
+              source_code: file.content,
+              file_name: file.fileName,
+              is_js: true,
+              last_loaded_at: Date.now(),
+              last_error: null,
+            });
+            syncedLocal++;
+          }
+        } else {
+          try {
+            botDb.createCommand({
+              name: meta.name,
+              description: meta.description,
+              category: meta.category,
+              response: `Command .${meta.name} executed.`,
+              aliases: meta.aliases,
+              enabled: true,
+              source_code: file.content,
+              file_name: file.fileName,
+              is_js: true,
+              last_loaded_at: Date.now(),
+              last_error: null,
+            });
+            syncedLocal++;
+          } catch {}
+        }
+      }
+      if (res.hydratedCount > 0) {
+        console.log(
+          `[GitHubCommands] Hydrated ${res.hydratedCount} command file(s) from ${res.repo} (${res.branch}) directly into commands/`
+        );
+      }
+      return syncedLocal;
+    } catch (err: any) {
+      console.warn(`[GitHubCommands] Startup hydrate skipped: ${err?.message || err}`);
+      return 0;
+    }
+  }
+
   public async syncCommandsToSupabaseNow(timeoutMs = 5000): Promise<boolean> {
     if (!isSupabaseVaultConfigured() || this.isShuttingDown || sessionCloudSync.isWorkerNode()) {
+      return false;
+    }
+    if (isGitHubCommandsSyncActive(botDb.getSettings(), process.env)) {
       return false;
     }
     this.hasPendingAdminMutation = true;

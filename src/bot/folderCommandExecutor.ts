@@ -99,6 +99,8 @@ interface RuntimeBundle {
       errors: Array<{ file: string; error: string }>;
     };
     findFolderCommandFast?: (nameOrAlias: string, allowRefresh?: boolean) => FolderLoadedCommand | undefined;
+    reloadSingleFolderCommandFile?: (relPath: string) => boolean;
+    removeFolderCommandFile?: (relPath: string) => boolean;
   };
   config: any;
   adapter: any;
@@ -610,6 +612,26 @@ export function findFolderCommand(
     found = loader.loadAllFolderCommands(true).commandsMap.get(clean);
   }
   return found;
+}
+
+export function reloadFolderCommandFile(relPath: string): boolean {
+  try {
+    const loader = getRuntime().loader;
+    if (typeof loader.reloadSingleFolderCommandFile === 'function') {
+      return Boolean(loader.reloadSingleFolderCommandFile(relPath));
+    }
+  } catch {}
+  return false;
+}
+
+export function removeFolderCommandFile(relPath: string): boolean {
+  try {
+    const loader = getRuntime().loader;
+    if (typeof loader.removeFolderCommandFile === 'function') {
+      return Boolean(loader.removeFolderCommandFile(relPath));
+    }
+  } catch {}
+  return false;
 }
 
 function normalizeNum(jidOrPhone: string | undefined | null): string {

@@ -24,7 +24,9 @@ import {
 } from '../utils/senderBroadcast.ts';
 import { botDb } from './db.ts';
 import {
+  reloadFolderCommandFile,
   reloadRuntimeDatabaseFromBridge,
+  removeFolderCommandFile,
   setClusterSessionRefresher,
 } from '../bot/folderCommandExecutor.ts';
 import { validateCommandCode } from './commandRunner.ts';
@@ -52,6 +54,7 @@ import { buildAllCommandsAtoZZip } from './commandsZipExport.ts';
 import {
   clusterBalancer,
   formatRamLabel,
+  getDefaultHerokuWorkerUrls,
   mergeClusterSessions,
   partitionMainOwnerClusterSessions,
   normalizeWorkerBaseUrl,
@@ -67,8 +70,10 @@ import {
   sanitizeGitHubBranch,
 } from './githubRepoVault.ts';
 import {
+  buildGitHubCommandRelPath,
   deleteCommandFromGitHubAndDisk,
   isCustomSaveableCommand,
+  isGitHubCommandsSyncActive,
   maskGitHubToken,
   probeGitHubCommandsRepo,
   resolveGitHubCommandsConfig,
@@ -76,6 +81,11 @@ import {
   syncCommandToGitHubAndDisk,
   type GitHubCommandSyncResult,
 } from './githubCommandsSync.ts';
+import {
+  isGitHubConfigSyncActive,
+  pushBotSettingsToGitHub,
+  pushHerokuServersToGitHub,
+} from './githubConfigSync.ts';
 import {
   SUPABASE_SETUP_SQL,
   clearRuntimeSupabaseConfig,
@@ -1420,11 +1430,18 @@ const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?
   const mem = process.memoryUsage();
   const localActive = whatsappService.getActiveSessionCount();
   const localMax = whatsappService.getMaxLocalSessionCapacity();
+  const selfOrigin = resolvePrimaryPublicUrl();
+  const defaultWorkersRaw = !sessionCloudSync.isWorkerNode()
+    ? getDefaultHerokuWorkerUrls(selfOrigin || settings.render_url).join('\n')
+    : '';
   const rawWorkers =
     overrideWorkerUrls !== undefined
       ? overrideWorkerUrls
-      : resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
-  const selfOrigin = resolvePrimaryPublicUrl();
+      : resolveEffectiveClusterWorkerUrls(
+          settings.cluster_worker_urls,
+          process.env.CLUSTER_WORKER_URLS,
+          defaultWorkersRaw
+        );
   const workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, selfOrigin, forceProbe);
   const primarySyncHash = botDb.getClusterConfigSyncHash();
 
@@ -1545,20 +1562,52 @@ apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, re
     let serversCloudSynced = false;
     if (workerUrls !== undefined || strategy !== undefined) {
       const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+      botDb.updateSetting('heroku_defaults_seeded_v1', 'true');
       botDb.logAudit(
         'UPDATE_HEROKU_WORKERS',
         `Updated Heroku worker pool (${parseClusterWorkerUrls(normalizedRaw || '', settings.render_url).length} worker URLs)`,
         ip
       );
-      serversCloudSynced = await whatsappService.syncClusterServersToSupabaseNow({
-        workerUrls: workerUrls !== undefined ? cleanedWorkerList : undefined,
-        strategy:
-          strategy === 'least_loaded' || strategy === 'fill_local_first' ? strategy : undefined,
-        allowEmptyOverwrite: workerUrls !== undefined && cleanedWorkerList.length === 0,
-        removedUrls: workerUrls !== undefined ? removedWorkerUrls : undefined,
-        timeoutMs: 8000,
-      });
-      void whatsappService.flushSupabaseBotStateNow().catch(() => false);
+      const nextSettings = botDb.getSettings();
+      const targetWorkers =
+        workerUrls !== undefined
+          ? cleanedWorkerList
+          : parseClusterWorkerUrls(nextSettings.cluster_worker_urls, nextSettings.render_url);
+      const targetStrategy: 'least_loaded' | 'fill_local_first' =
+        strategy === 'least_loaded' || strategy === 'fill_local_first'
+          ? strategy
+          : nextSettings.cluster_load_balancer_strategy === 'fill_local_first'
+            ? 'fill_local_first'
+            : 'least_loaded';
+
+      // Save directly to GitHub config/heroku-servers.json first (fast, zero Supabase load!)
+      let ghSynced = false;
+      if (isGitHubConfigSyncActive(nextSettings, process.env)) {
+        const ghRes = await pushHerokuServersToGitHub(
+          {
+            workers: targetWorkers,
+            strategy: targetStrategy,
+            explicitEmpty: workerUrls !== undefined && cleanedWorkerList.length === 0,
+            updatedAt: Date.now(),
+          },
+          nextSettings,
+          { env: process.env, timeoutMs: 8000 }
+        ).catch(() => null);
+        ghSynced = Boolean(ghRes?.synced);
+      }
+
+      if (ghSynced) {
+        serversCloudSynced = true;
+      } else {
+        serversCloudSynced = await whatsappService.syncClusterServersToSupabaseNow({
+          workerUrls: workerUrls !== undefined ? cleanedWorkerList : undefined,
+          strategy:
+            strategy === 'least_loaded' || strategy === 'fill_local_first' ? strategy : undefined,
+          allowEmptyOverwrite: workerUrls !== undefined && cleanedWorkerList.length === 0,
+          removedUrls: workerUrls !== undefined ? removedWorkerUrls : undefined,
+          timeoutMs: 8000,
+        });
+      }
     }
 
     // Push commands, categories & settings to any newly connected or out-of-sync workers immediately
@@ -3582,7 +3631,19 @@ function buildGitHubCommandsSyncStatusSnapshot() {
   };
 }
 
-function appendGitHubSyncNote(baseMsg: string, _syncRes?: GitHubCommandSyncResult | null): string {
+function appendGitHubSyncNote(baseMsg: string, syncRes?: GitHubCommandSyncResult | null): string {
+  if (!syncRes) return baseMsg;
+  if (syncRes.synced && syncRes.relPath) {
+    return syncRes.action === 'delete'
+      ? `${baseMsg} (Removed from GitHub: ${syncRes.relPath})`
+      : `${baseMsg} (Saved directly to GitHub: ${syncRes.relPath})`;
+  }
+  if (syncRes.error) {
+    return `${baseMsg} (GitHub sync failed: ${syncRes.error})`;
+  }
+  if (syncRes.action !== 'skip' && !syncRes.configured) {
+    return `${baseMsg} (Saved locally — set GitHub repo & token in env to save directly to GitHub.)`;
+  }
   return baseMsg;
 }
 
@@ -3769,7 +3830,10 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('CREATE_COMMAND', `Created custom command .${cmd.name} (${isJsFlag ? 'JS Plugin' : 'Template'})`, ip);
     scheduleClusterPushSync();
-    await whatsappService.syncCommandsToSupabaseNow(5000);
+    const useGitHubOnly = isGitHubCommandsSyncActive(botDb.getSettings(), process.env);
+    if (!useGitHubOnly) {
+      await whatsappService.syncCommandsToSupabaseNow(5000);
+    }
 
     const githubSync = await syncCommandToGitHubAndDisk(cmd, {
       action: 'create',
@@ -3780,7 +3844,7 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
       enabled: true,
       synced: false,
       action: 'create' as const,
-      relPath: `commands/general/${cmd.name}.js`,
+      relPath: buildGitHubCommandRelPath(cmd),
       localSaved: false,
       repo: null,
       branch: 'main',
@@ -3788,6 +3852,10 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
       htmlUrl: null,
       error: err?.message || 'GitHub commands sync error',
     }));
+
+    if (githubSync.localSaved) {
+      reloadFolderCommandFile(githubSync.relPath);
+    }
 
     if (githubSync.synced) {
       botDb.logAudit(
@@ -3900,7 +3968,9 @@ apiRouter.put('/admin/commands/:id', requireAdminAuth, async (req: Request, res:
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('UPDATE_COMMAND', `Updated command .${updated.name}`, ip);
     scheduleClusterPushSync();
-    await whatsappService.syncCommandsToSupabaseNow(5000);
+    if (!isGitHubCommandsSyncActive(botDb.getSettings(), process.env)) {
+      await whatsappService.syncCommandsToSupabaseNow(5000);
+    }
 
     const githubSync = await syncCommandToGitHubAndDisk(updated, {
       action: 'update',
@@ -3912,7 +3982,8 @@ apiRouter.put('/admin/commands/:id', requireAdminAuth, async (req: Request, res:
       enabled: true,
       synced: false,
       action: 'update' as const,
-      relPath: `commands/general/${updated.name}.js`,
+      relPath: buildGitHubCommandRelPath(updated),
+      previousRelPath: previousCmd ? buildGitHubCommandRelPath(previousCmd) : null,
       localSaved: false,
       repo: null,
       branch: 'main',
@@ -3921,12 +3992,21 @@ apiRouter.put('/admin/commands/:id', requireAdminAuth, async (req: Request, res:
       error: err?.message || 'GitHub commands sync error',
     }));
 
+    if (githubSync.localSaved) {
+      if (githubSync.previousRelPath && githubSync.previousRelPath !== githubSync.relPath) {
+        removeFolderCommandFile(githubSync.previousRelPath);
+      }
+      reloadFolderCommandFile(githubSync.relPath);
+    }
+
     if (githubSync.synced) {
       botDb.logAudit(
         'GITHUB_COMMAND_COMMIT',
         `Updated .${updated.name} in GitHub ${githubSync.repo}/${githubSync.relPath} (commit=${githubSync.commitSha || 'ok'})`,
         ip
       );
+    } else if (githubSync.error) {
+      botDb.logAudit('GITHUB_COMMAND_ERROR', `Failed to update .${updated.name} in GitHub: ${githubSync.error}`, ip);
     }
 
     res.json({
@@ -3956,18 +4036,44 @@ apiRouter.delete('/admin/commands/:id', requireAdminAuth, async (req: Request, r
   const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
   botDb.logAudit('DELETE_COMMAND', `Deleted command #${id} (${cmd ? cmd.name : ''})`, ip);
   scheduleClusterPushSync();
-  await whatsappService.syncCommandsToSupabaseNow(5000);
+  if (!isGitHubCommandsSyncActive(botDb.getSettings(), process.env)) {
+    await whatsappService.syncCommandsToSupabaseNow(5000);
+  }
 
+  let githubSync: GitHubCommandSyncResult | null = null;
   if (cmd && isCustomSaveableCommand(cmd)) {
-    void deleteCommandFromGitHubAndDisk(cmd, {
+    githubSync = await deleteCommandFromGitHubAndDisk(cmd, {
       settings: botDb.getSettings(),
       env: process.env,
-    }).catch(() => null);
+    }).catch((err: any) => ({
+      configured: false,
+      enabled: true,
+      synced: false,
+      action: 'delete' as const,
+      relPath: buildGitHubCommandRelPath(cmd),
+      localSaved: false,
+      repo: null,
+      branch: 'main',
+      commitSha: null,
+      htmlUrl: null,
+      error: err?.message || 'GitHub command delete failed',
+    }));
+    removeFolderCommandFile(githubSync.relPath);
+    if (githubSync.synced) {
+      botDb.logAudit(
+        'GITHUB_COMMAND_DELETE',
+        `Removed .${cmd.name} from GitHub ${githubSync.repo}/${githubSync.relPath}`,
+        ip
+      );
+    } else if (githubSync.error) {
+      botDb.logAudit('GITHUB_COMMAND_ERROR', `Failed to remove .${cmd.name} from GitHub: ${githubSync.error}`, ip);
+    }
   }
 
   res.json({
     success: true,
-    message: 'Command deleted successfully.',
+    githubSync,
+    message: appendGitHubSyncNote('Command deleted successfully.', githubSync),
   });
 });
 
@@ -3984,7 +4090,9 @@ apiRouter.post('/admin/commands/:id/toggle', requireAdminAuth, async (req: Reque
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('TOGGLE_COMMAND', `${enabled ? 'Enabled' : 'Disabled'} command .${cmd.name}`, ip);
     scheduleClusterPushSync();
-    await whatsappService.syncCommandsToSupabaseNow(5000);
+    if (!isGitHubCommandsSyncActive(botDb.getSettings(), process.env)) {
+      await whatsappService.syncCommandsToSupabaseNow(5000);
+    }
     res.json({ success: true, data: cmd });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -4022,8 +4130,11 @@ apiRouter.post('/admin/commands/:id/reload', requireAdminAuth, async (req: Reque
     });
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('RELOAD_COMMAND', `Reloaded command .${cmd.name}`, ip);
+    reloadFolderCommandFile(buildGitHubCommandRelPath(updated));
     scheduleClusterPushSync();
-    await whatsappService.syncCommandsToSupabaseNow(5000);
+    if (!isGitHubCommandsSyncActive(botDb.getSettings(), process.env)) {
+      await whatsappService.syncCommandsToSupabaseNow(5000);
+    }
     res.json({ success: true, message: `Command .${cmd.name} successfully verified and reloaded!`, data: updated });
   } catch (err: any) {
     botDb.updateCommandError(id, err.message);
@@ -4106,7 +4217,9 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('OVERWRITE_JS_COMMAND', `Updated JS command .${updated.name}`, ip);
     scheduleClusterPushSync();
-    await whatsappService.syncCommandsToSupabaseNow(5000);
+    if (!isGitHubCommandsSyncActive(botDb.getSettings(), process.env)) {
+      await whatsappService.syncCommandsToSupabaseNow(5000);
+    }
 
     const githubSync = await syncCommandToGitHubAndDisk(updated, {
       action: 'update',
@@ -4118,7 +4231,8 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
       enabled: true,
       synced: false,
       action: 'update' as const,
-      relPath: `commands/general/${updated.name}.js`,
+      relPath: buildGitHubCommandRelPath(updated),
+      previousRelPath: buildGitHubCommandRelPath(previousSnapshot),
       localSaved: false,
       repo: null,
       branch: 'main',
@@ -4127,12 +4241,21 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
       error: err?.message || 'GitHub commands sync error',
     }));
 
+    if (githubSync.localSaved) {
+      if (githubSync.previousRelPath && githubSync.previousRelPath !== githubSync.relPath) {
+        removeFolderCommandFile(githubSync.previousRelPath);
+      }
+      reloadFolderCommandFile(githubSync.relPath);
+    }
+
     if (githubSync.synced) {
       botDb.logAudit(
         'GITHUB_COMMAND_COMMIT',
         `Saved overwritten .${updated.name} directly to GitHub ${githubSync.repo}/${githubSync.relPath} (commit=${githubSync.commitSha || 'ok'})`,
         ip
       );
+    } else if (githubSync.error) {
+      botDb.logAudit('GITHUB_COMMAND_ERROR', `Failed to save overwritten .${updated.name} to GitHub: ${githubSync.error}`, ip);
     }
 
     let notificationResult: any = null;
@@ -4182,7 +4305,9 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('INSTALL_JS_COMMAND', `Validated and installed JS command .${cmd.name}`, ip);
     scheduleClusterPushSync();
-    await whatsappService.syncCommandsToSupabaseNow(5000);
+    if (!isGitHubCommandsSyncActive(botDb.getSettings(), process.env)) {
+      await whatsappService.syncCommandsToSupabaseNow(5000);
+    }
 
     const githubSync = await syncCommandToGitHubAndDisk(cmd, {
       action: 'create',
@@ -4193,7 +4318,7 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
       enabled: true,
       synced: false,
       action: 'create' as const,
-      relPath: `commands/general/${cmd.name}.js`,
+      relPath: buildGitHubCommandRelPath(cmd),
       localSaved: false,
       repo: null,
       branch: 'main',
@@ -4201,6 +4326,10 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
       htmlUrl: null,
       error: err?.message || 'GitHub commands sync error',
     }));
+
+    if (githubSync.localSaved) {
+      reloadFolderCommandFile(githubSync.relPath);
+    }
 
     if (githubSync.synced) {
       botDb.logAudit(
@@ -4960,7 +5089,18 @@ const handleAdminUpdateMaintenance = async (req: Request, res: Response) => {
   }
 
   try {
-    await whatsappService.syncAdminStateToCloudVault(4000);
+    const curAll = botDb.getSettings();
+    let ghOk = false;
+    if (isGitHubConfigSyncActive(curAll, process.env)) {
+      const ghRes = await pushBotSettingsToGitHub(curAll, botDb.getSettingTimestamps(), {
+        env: process.env,
+        timeoutMs: 7000,
+      }).catch(() => null);
+      ghOk = Boolean(ghRes?.synced);
+    }
+    if (!ghOk) {
+      await whatsappService.syncAdminStateToCloudVault(5000);
+    }
     scheduleClusterPushSync();
   } catch {}
 
@@ -5111,7 +5251,18 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
         prevSettingsSnapshot.menu_forward_channel_jid
       );
     }
-    const settingsCloudSynced = await whatsappService.syncAdminStateToCloudVault(7000);
+    const allAfterBatch = botDb.getSettings();
+    let settingsCloudSynced = false;
+    if (isGitHubConfigSyncActive(allAfterBatch, process.env)) {
+      const ghRes = await pushBotSettingsToGitHub(allAfterBatch, botDb.getSettingTimestamps(), {
+        env: process.env,
+        timeoutMs: 7000,
+      }).catch(() => null);
+      settingsCloudSynced = Boolean(ghRes?.synced);
+    }
+    if (!settingsCloudSynced) {
+      settingsCloudSynced = await whatsappService.syncAdminStateToCloudVault(7000);
+    }
     scheduleClusterPushSync();
     botDb.logAudit('UPDATE_SETTINGS_BATCH', `Updated ${count} bot settings in batch`, ip);
     return res.json({
@@ -5164,7 +5315,18 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
   if (key === 'menu_image_url' || key === 'menu_image_enabled') {
     invalidateMenuImageCache();
   }
-  const settingsCloudSynced = await whatsappService.syncAdminStateToCloudVault(7000);
+  const allAfterSingle = botDb.getSettings();
+  let settingsCloudSynced = false;
+  if (isGitHubConfigSyncActive(allAfterSingle, process.env)) {
+    const ghRes = await pushBotSettingsToGitHub(allAfterSingle, botDb.getSettingTimestamps(), {
+      env: process.env,
+      timeoutMs: 7000,
+    }).catch(() => null);
+    settingsCloudSynced = Boolean(ghRes?.synced);
+  }
+  if (!settingsCloudSynced) {
+    settingsCloudSynced = await whatsappService.syncAdminStateToCloudVault(7000);
+  }
   scheduleClusterPushSync();
   botDb.logAudit('UPDATE_SETTING', `Updated setting ${key} = ${finalValue}`, ip);
 

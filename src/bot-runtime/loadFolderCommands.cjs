@@ -381,11 +381,112 @@ function loadAllFolderCommands(force = false) {
   return cachedResult;
 }
 
+function removeFolderCommandFile(relPathInput) {
+  const relPath = String(relPathInput || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!relPath) return false;
+  let removed = false;
+  const prevList = loadedFilesCache.get(relPath);
+  if (prevList) {
+    for (const item of prevList) {
+      if (item && item.name) {
+        if (lazyCommandsMap.get(item.name)?.filePath === relPath) {
+          lazyCommandsMap.delete(item.name);
+        }
+        if (cachedResult?.commandsMap.get(item.name)?.filePath === relPath) {
+          cachedResult.commandsMap.delete(item.name);
+        }
+      }
+      if (Array.isArray(item?.aliases)) {
+        for (const alias of item.aliases) {
+          if (lazyCommandsMap.get(alias)?.filePath === relPath) {
+            lazyCommandsMap.delete(alias);
+          }
+          if (cachedResult?.commandsMap.get(alias)?.filePath === relPath) {
+            cachedResult.commandsMap.delete(alias);
+          }
+        }
+      }
+    }
+    loadedFilesCache.delete(relPath);
+    removed = true;
+  }
+  if (indexedKnownFiles) {
+    indexedKnownFiles.delete(relPath);
+  }
+  if (lazyIndexMap) {
+    for (const [k, v] of lazyIndexMap.entries()) {
+      if (v === relPath) lazyIndexMap.delete(k);
+    }
+  }
+  if (cachedResult && Array.isArray(cachedResult.commands)) {
+    const before = cachedResult.commands.length;
+    cachedResult.commands = cachedResult.commands.filter((c) => c && c.filePath !== relPath);
+    if (cachedResult.commands.length !== before) {
+      cachedResult.uniqueCount = cachedResult.commands.length;
+      removed = true;
+    }
+  }
+  return removed;
+}
+
+function reloadSingleFolderCommandFile(relPathInput) {
+  const relPath = String(relPathInput || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!relPath) return false;
+  const absPath = path.resolve(ROOT_DIR, relPath);
+  const commandsBase = path.resolve(ROOT_DIR, 'commands');
+  if (!absPath.startsWith(commandsBase + path.sep) || !fs.existsSync(absPath)) {
+    return removeFolderCommandFile(relPath);
+  }
+  removeFolderCommandFile(relPath);
+  try {
+    const normalizedList = loadSingleFileNormalized(absPath);
+    loadedFilesCache.set(relPath, normalizedList);
+    if (indexedKnownFiles) {
+      indexedKnownFiles.add(relPath);
+    }
+    if (lazyIndexMap) {
+      for (const item of normalizedList) {
+        if (item.name) lazyIndexMap.set(item.name, relPath);
+        if (Array.isArray(item.aliases)) {
+          for (const alias of item.aliases) {
+            lazyIndexMap.set(alias, relPath);
+          }
+        }
+      }
+    }
+    for (const item of normalizedList) {
+      if (item.name) lazyCommandsMap.set(item.name, item);
+      if (Array.isArray(item.aliases)) {
+        for (const alias of item.aliases) {
+          lazyCommandsMap.set(alias, item);
+        }
+      }
+      if (cachedResult) {
+        if (item.name) cachedResult.commandsMap.set(item.name, item);
+        if (Array.isArray(item.aliases)) {
+          for (const alias of item.aliases) {
+            cachedResult.commandsMap.set(alias, item);
+          }
+        }
+        cachedResult.commands.push(item);
+      }
+    }
+    if (cachedResult) {
+      cachedResult.uniqueCount = cachedResult.commands.length;
+    }
+    return normalizedList.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 commandLoader.setCommandsGetter(() => loadAllFolderCommands().commandsMap);
 
 module.exports = {
   loadAllFolderCommands,
   findFolderCommandFast,
+  reloadSingleFolderCommandFile,
+  removeFolderCommandFile,
   getCommandsMap: () => loadAllFolderCommands().commandsMap,
   getUniqueCommands: () => loadAllFolderCommands().commands,
   getLazyLoadedFileCount: () => loadedFilesCache.size,
