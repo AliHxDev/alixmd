@@ -23,6 +23,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import dns from 'node:dns';
+import net from 'node:net';
 import http from 'node:http';
 import https from 'node:https';
 import { Pool, type PoolConfig } from 'pg';
@@ -362,25 +363,89 @@ export function isSupabaseTimeoutOrNetworkError(err: unknown): boolean {
   );
 }
 
-export function fetchSupabaseViaNodeHttp(
-  urlStr: string,
+const SUPABASE_DNS_CACHE = new Map<string, { ips: string[]; expiresAt: number }>();
+const SUPABASE_PUBLIC_RESOLVER = (() => {
+  try {
+    const r = new dns.promises.Resolver({ timeout: 1500, tries: 1 });
+    r.setServers(['1.1.1.1', '8.8.8.8']);
+    return r;
+  } catch {
+    return null;
+  }
+})();
+
+export async function resolveSupabaseIpv4Addresses(
+  hostname: string,
+  timeoutMs = 2_000
+): Promise<string[]> {
+  const cleanHost = String(hostname || '').trim().toLowerCase();
+  if (!cleanHost || cleanHost === 'localhost' || net.isIP(cleanHost)) {
+    return [];
+  }
+  const now = Date.now();
+  const cached = SUPABASE_DNS_CACHE.get(cleanHost);
+  if (cached && cached.expiresAt > now && cached.ips.length > 0) {
+    return cached.ips;
+  }
+
+  const raceTimeout = <T>(p: Promise<T>, ms: number): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('DNS timeout')), Math.max(400, ms));
+      if (t.unref) t.unref();
+      p.then(
+        (v) => {
+          clearTimeout(t);
+          resolve(v);
+        },
+        (e) => {
+          clearTimeout(t);
+          reject(e);
+        }
+      );
+    });
+
+  // 1. Try OS c-ares DNS (non-blocking, bypasses libuv dns.lookup threadpool)
+  try {
+    const ips = await raceTimeout(dns.promises.resolve4(cleanHost), Math.min(timeoutMs, 1_500));
+    const valid = Array.from(new Set(ips.filter((ip) => net.isIPv4(ip))));
+    if (valid.length > 0) {
+      SUPABASE_DNS_CACHE.set(cleanHost, { ips: valid, expiresAt: now + 5 * 60_000 });
+      return valid;
+    }
+  } catch {
+    // Fall through to public DNS resolver
+  }
+
+  // 2. Fallback to direct Cloudflare/Google UDP DNS (helps if container /etc/resolv.conf stalls)
+  if (SUPABASE_PUBLIC_RESOLVER) {
+    try {
+      const ips = await raceTimeout(
+        SUPABASE_PUBLIC_RESOLVER.resolve4(cleanHost),
+        Math.min(timeoutMs, 1_800)
+      );
+      const valid = Array.from(new Set(ips.filter((ip) => net.isIPv4(ip))));
+      if (valid.length > 0) {
+        SUPABASE_DNS_CACHE.set(cleanHost, { ips: valid, expiresAt: now + 5 * 60_000 });
+        return valid;
+      }
+    } catch {
+      // Fall through to empty list (caller uses OS lookup)
+    }
+  }
+
+  return [];
+}
+
+function performSingleNodeHttpRequest(
+  parsed: URL,
   init: RequestInit | undefined,
-  options?: { timeoutMs?: number; family?: 4 | 6 }
+  options: { timeoutMs: number; family?: 4 | 6; connectIp?: string }
 ): Promise<{ ok: boolean; status: number; text: string; headers: Record<string, string> }> {
   return new Promise((resolve, reject) => {
-    let parsed: URL;
-    try {
-      parsed = new URL(urlStr);
-    } catch (err) {
-      return reject(err);
-    }
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return reject(new Error(`Unsupported protocol: ${parsed.protocol}`));
-    }
     const isHttps = parsed.protocol === 'https:';
     const transport = isHttps ? https : http;
     const method = String(init?.method || 'GET').toUpperCase();
-    const timeoutMs = Math.max(1000, options?.timeoutMs ?? 8_500);
+    const timeoutMs = Math.max(800, options.timeoutMs);
     const outHeaders: Record<string, string> = {
       Accept: 'application/json',
       'Accept-Encoding': 'identity',
@@ -400,6 +465,10 @@ export function fetchSupabaseViaNodeHttp(
       }
     }
 
+    if (options.connectIp && !outHeaders.Host && !outHeaders.host) {
+      outHeaders.Host = parsed.host;
+    }
+
     let bodyBuf: Buffer | null = null;
     if (init?.body !== undefined && init?.body !== null && method !== 'GET' && method !== 'HEAD') {
       const encoded: Buffer =
@@ -415,63 +484,88 @@ export function fetchSupabaseViaNodeHttp(
     }
 
     let settled = false;
+    let phase: 'dns' | 'tcp-connect' | 'tls-handshake' | 'awaiting-headers' | 'reading-body' =
+      options.connectIp ? 'tcp-connect' : 'dns';
+    const targetLabel = options.connectIp ? ` via ${options.connectIp}` : '';
     const finishErr = (err: Error) => {
       if (settled) return;
       settled = true;
       reject(err);
     };
 
-    const req = transport.request(
-      {
-        protocol: parsed.protocol,
-        hostname: parsed.hostname,
-        port: parsed.port || (isHttps ? 443 : 80),
-        path: `${parsed.pathname}${parsed.search}`,
-        method,
-        headers: outHeaders,
-        family: options?.family ?? 4,
-        agent: false,
-        timeout: timeoutMs,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk) => {
-          if (Buffer.isBuffer(chunk)) chunks.push(chunk);
-          else chunks.push(Buffer.from(chunk));
-        });
-        res.on('end', () => {
-          if (settled) return;
-          settled = true;
-          const status = res.statusCode || 0;
-          const respHeaders: Record<string, string> = {};
-          for (const [k, v] of Object.entries(res.headers || {})) {
-            if (typeof v === 'string') respHeaders[k.toLowerCase()] = v;
-            else if (Array.isArray(v)) respHeaders[k.toLowerCase()] = v.join(', ');
-          }
-          resolve({
-            ok: status >= 200 && status < 300,
-            status,
-            text: Buffer.concat(chunks).toString('utf8'),
-            headers: respHeaders,
-          });
-        });
-        res.on('error', (err) => finishErr(err));
-      }
-    );
+    const reqOptions: https.RequestOptions = {
+      protocol: parsed.protocol,
+      hostname: options.connectIp || parsed.hostname,
+      port: parsed.port || (isHttps ? 443 : 80),
+      path: `${parsed.pathname}${parsed.search}`,
+      method,
+      headers: outHeaders,
+      agent: false,
+      timeout: timeoutMs,
+      ...(options.family ? { family: options.family } : {}),
+      ...(isHttps && options.connectIp ? { servername: parsed.hostname } : {}),
+    };
 
-    const timer = setTimeout(() => {
-      const err: any = new Error(`IPv4 HTTPS request timed out after ${timeoutMs}ms`);
+    const req = transport.request(reqOptions, (res) => {
+      phase = 'reading-body';
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk) => {
+        if (Buffer.isBuffer(chunk)) chunks.push(chunk);
+        else chunks.push(Buffer.from(chunk));
+      });
+      res.on('end', () => {
+        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        const status = res.statusCode || 0;
+        const respHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(res.headers || {})) {
+          if (typeof v === 'string') respHeaders[k.toLowerCase()] = v;
+          else if (Array.isArray(v)) respHeaders[k.toLowerCase()] = v.join(', ');
+        }
+        resolve({
+          ok: status >= 200 && status < 300,
+          status,
+          text: Buffer.concat(chunks).toString('utf8'),
+          headers: respHeaders,
+        });
+      });
+      res.on('error', (err) => {
+        clearTimeout(timer);
+        finishErr(err);
+      });
+    });
+
+    req.on('socket', (sock) => {
+      sock.on('lookup', () => {
+        if (phase === 'dns') phase = 'tcp-connect';
+      });
+      sock.on('connect', () => {
+        phase = isHttps ? 'tls-handshake' : 'awaiting-headers';
+      });
+      sock.on('secureConnect', () => {
+        phase = 'awaiting-headers';
+      });
+    });
+
+    const buildTimeoutErr = () => {
+      const err: any = new Error(
+        `IPv4 HTTPS request timed out after ${timeoutMs}ms (phase=${phase}${targetLabel})`
+      );
       err.name = 'TimeoutError';
       err.code = 'ETIMEDOUT';
+      return err;
+    };
+
+    const timer = setTimeout(() => {
+      const err = buildTimeoutErr();
       req.destroy(err);
       finishErr(err);
     }, timeoutMs);
     if (timer.unref) timer.unref();
 
     req.on('timeout', () => {
-      const err: any = new Error(`IPv4 HTTPS request timed out after ${timeoutMs}ms`);
-      err.name = 'TimeoutError';
-      err.code = 'ETIMEDOUT';
+      const err = buildTimeoutErr();
       req.destroy(err);
       finishErr(err);
     });
@@ -488,6 +582,83 @@ export function fetchSupabaseViaNodeHttp(
     }
     req.end();
   });
+}
+
+export async function fetchSupabaseViaNodeHttp(
+  urlStr: string,
+  init: RequestInit | undefined,
+  options?: { timeoutMs?: number; family?: 4 | 6; connectIp?: string; skipCaresDns?: boolean }
+): Promise<{ ok: boolean; status: number; text: string; headers: Record<string, string> }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch (err) {
+    throw err;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`Unsupported protocol: ${parsed.protocol}`);
+  }
+
+  const totalTimeoutMs = Math.max(1000, options?.timeoutMs ?? 8_500);
+  const requestedFamily = options?.family ?? 4;
+
+  // Direct single request for loopback, literal IPs, or explicit connectIp overrides
+  if (
+    options?.connectIp ||
+    options?.skipCaresDns ||
+    parsed.hostname === 'localhost' ||
+    net.isIP(parsed.hostname) !== 0
+  ) {
+    return await performSingleNodeHttpRequest(parsed, init, {
+      timeoutMs: totalTimeoutMs,
+      family: options?.connectIp ? 4 : requestedFamily,
+      connectIp: options?.connectIp,
+    });
+  }
+
+  // Non-blocking c-ares DNS lookup (+ 1.1.1.1/8.8.8.8 fallback) bypasses libuv threadpool stalls
+  // and rotates across multiple Cloudflare IPv4 addresses if the first IP stalls on Heroku.
+  const startedAt = Date.now();
+  const resolvedIps =
+    requestedFamily === 4
+      ? await resolveSupabaseIpv4Addresses(parsed.hostname, Math.min(2_000, Math.floor(totalTimeoutMs * 0.35)))
+      : [];
+
+  const attempts: Array<{ connectIp?: string; family?: 4 | 6 }> = [];
+  for (const ip of resolvedIps.slice(0, 2)) {
+    attempts.push({ connectIp: ip, family: 4 });
+  }
+  // Always keep one OS-default fallback attempt (handles proxy/dual-stack/custom DNS environments)
+  attempts.push({ connectIp: undefined, family: requestedFamily === 4 && resolvedIps.length > 0 ? undefined : requestedFamily });
+
+  let lastErr: unknown = null;
+  for (let i = 0; i < attempts.length; i++) {
+    const elapsed = Date.now() - startedAt;
+    const remaining = totalTimeoutMs - elapsed;
+    if (remaining < 900 && i > 0) {
+      break;
+    }
+    const perAttemptBudget =
+      i < attempts.length - 1
+        ? Math.max(1_500, Math.floor(remaining * 0.55))
+        : Math.max(1_200, remaining);
+    try {
+      return await performSingleNodeHttpRequest(parsed, init, {
+        timeoutMs: perAttemptBudget,
+        family: attempts[i].family,
+        connectIp: attempts[i].connectIp,
+      });
+    } catch (err) {
+      lastErr = err;
+      if (!isSupabaseTimeoutOrNetworkError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error(`IPv4 HTTPS request timed out after ${totalTimeoutMs}ms`);
 }
 
 export function isLikelySupabasePostgresUrl(raw: string | undefined | null): boolean {
@@ -1992,7 +2163,7 @@ export class SupabaseHybridVault {
     }
 
     if (!connected && hasRest) {
-      const probeOpts = { timeoutMs: 5_500, fallbackTimeoutMs: 8_500 };
+      const probeOpts = { timeoutMs: 6_000, fallbackTimeoutMs: 7_500 };
       const [accSettled, srvSettled] = await Promise.allSettled([
         this.restRequest<Array<{ user_count?: number }>>(
           cfg,
@@ -2070,7 +2241,7 @@ export class SupabaseHybridVault {
                   includeContentType: false,
                 }),
               },
-              { timeoutMs: 4_000, family: 4 }
+              { timeoutMs: 6_000, family: 4 }
             );
             if (gwRes.status === 401 || gwRes.status === 403) {
               probeErr = new Error(formatSupabaseRestError(gwRes.status, gwRes.text, cfg.serviceRoleKey));

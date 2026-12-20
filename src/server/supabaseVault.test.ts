@@ -1315,4 +1315,47 @@ test('testConnection uses Promise.allSettled to stay connected on partial timeou
   }
 });
 
+test('resolveSupabaseIpv4Addresses skips literals/localhost and fetchSupabaseViaNodeHttp preserves Host header and timeout phase', async () => {
+  const http = await import('node:http');
+  const { resolveSupabaseIpv4Addresses, fetchSupabaseViaNodeHttp } = await import('./supabaseVault');
+
+  assert.deepEqual(await resolveSupabaseIpv4Addresses('localhost'), []);
+  assert.deepEqual(await resolveSupabaseIpv4Addresses('127.0.0.1'), []);
+  assert.deepEqual(await resolveSupabaseIpv4Addresses('104.18.38.10'), []);
+
+  let receivedHost = '';
+  const srv = http.createServer((req, res) => {
+    receivedHost = String(req.headers.host || '');
+    if (req.url?.includes('hang')) {
+      return; // leave open to trigger timeout phase
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.address() as { port: number };
+  try {
+    const res = await fetchSupabaseViaNodeHttp(
+      `http://example.supabase.co:${port}/rest/v1/`,
+      { method: 'GET' },
+      { connectIp: '127.0.0.1', timeoutMs: 2500 }
+    );
+    assert.equal(res.ok, true);
+    assert.equal(receivedHost, `example.supabase.co:${port}`);
+
+    await assert.rejects(
+      () =>
+        fetchSupabaseViaNodeHttp(
+          `http://example.supabase.co:${port}/hang`,
+          { method: 'GET' },
+          { connectIp: '127.0.0.1', timeoutMs: 1000 }
+        ),
+      (err: any) => err?.name === 'TimeoutError' && /phase=awaiting-headers via 127\.0\.0\.1/.test(String(err?.message))
+    );
+  } finally {
+    srv.close();
+  }
+});
+
 

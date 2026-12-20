@@ -5,7 +5,7 @@
 # Prevent glibc multi-arena native memory fragmentation (Sharp/libvips + SQLite + libuv)
 # on 512MB Heroku dynos. MUST be exported before `exec node` starts!
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
-export UV_THREADPOOL_SIZE="${UV_THREADPOOL_SIZE:-4}"
+export UV_THREADPOOL_SIZE="${UV_THREADPOOL_SIZE:-8}"
 
 parse_int_mb() {
   RAW_VAL="$1"
