@@ -7,6 +7,13 @@ import v8 from 'v8';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 import dotenv from 'dotenv';
+import dns from 'node:dns';
+
+try {
+  if (typeof dns.setDefaultResultOrder === 'function') {
+    dns.setDefaultResultOrder('ipv4first');
+  }
+} catch {}
 
 dotenv.config({ override: false });
 

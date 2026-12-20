@@ -1143,4 +1143,176 @@ test('loadRuntimeSupabaseConfig ignores incomplete override files missing an API
   }
 });
 
+test('isSupabaseTimeoutOrNetworkError classifies timeout/network errors and excludes auth/SQL errors', async () => {
+  const { isSupabaseTimeoutOrNetworkError } = await import('./supabaseVault');
+
+  const timeoutDom = new Error('The operation was aborted due to timeout');
+  timeoutDom.name = 'TimeoutError';
+  assert.equal(isSupabaseTimeoutOrNetworkError(timeoutDom), true);
+
+  const eai = Object.assign(new Error('getaddrinfo EAI_AGAIN'), { code: 'EAI_AGAIN' });
+  assert.equal(isSupabaseTimeoutOrNetworkError(eai), true);
+
+  const undiciErr = Object.assign(new Error('fetch failed'), {
+    cause: { code: 'UND_ERR_CONNECT_TIMEOUT' },
+  });
+  assert.equal(isSupabaseTimeoutOrNetworkError(undiciErr), true);
+
+  assert.equal(isSupabaseTimeoutOrNetworkError(new Error('HTTP 401 Unauthorized: Invalid API key')), false);
+  assert.equal(isSupabaseTimeoutOrNetworkError(new Error('PGRST205 missing table')), false);
+});
+
+test('fetchSupabaseViaNodeHttp and restRequest IPv4 fallback recover when fetch throws TimeoutError', async () => {
+  const http = await import('node:http');
+  const { fetchSupabaseViaNodeHttp } = await import('./supabaseVault');
+
+  const seenHeaders: Array<Record<string, string | string[] | undefined>> = [];
+  const server = http.createServer((req, res) => {
+    seenHeaders.push(req.headers);
+    if (req.url?.includes('slow')) {
+      setTimeout(() => {
+        res.writeHead(200);
+        res.end('[]');
+      }, 2500);
+      return;
+    }
+    if (req.url?.includes('alix_cluster_servers')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ worker_urls_json: '["https://w1.herokuapp.com"]' }]));
+      return;
+    }
+    if (req.url?.includes('alix_bot_accounts_vault')) {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Range': '0-0/42' });
+      res.end(JSON.stringify([{ user_count: 9 }]));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{"info":"ok"}');
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const originalFetch = globalThis.fetch;
+
+  try {
+    // 1. Direct loopback IPv4 request returns JSON and lowercased headers
+    const directRes = await fetchSupabaseViaNodeHttp(
+      `${baseUrl}/rest/v1/alix_bot_accounts_vault`,
+      { method: 'GET', headers: { apikey: 'sb_secret_loopback_test' } },
+      { timeoutMs: 3000, family: 4 }
+    );
+    assert.equal(directRes.ok, true);
+    assert.equal(directRes.status, 200);
+    assert.equal(directRes.headers['content-range'], '0-0/42');
+    assert.equal(seenHeaders[0].apikey, 'sb_secret_loopback_test');
+    assert.equal(seenHeaders[0].authorization, undefined);
+
+    // 2. Timeout fires cleanly with TimeoutError
+    await assert.rejects(
+      () => fetchSupabaseViaNodeHttp(`${baseUrl}/slow`, { method: 'GET' }, { timeoutMs: 1000, family: 4 }),
+      (err: any) => err?.name === 'TimeoutError'
+    );
+
+    // 3. When globalThis.fetch throws TimeoutError, testConnection falls back to IPv4 node:http and succeeds!
+    globalThis.fetch = (async () => {
+      const err = new Error('The operation was aborted due to timeout');
+      err.name = 'TimeoutError';
+      throw err;
+    }) as typeof fetch;
+
+    const svc = new SupabaseHybridVault();
+    const probe = await svc.testConnection({
+      SUPABASE_URL: baseUrl,
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_loopback_test',
+    } as unknown as NodeJS.ProcessEnv);
+
+    assert.equal(probe.connected, true);
+    assert.equal(probe.tablesReady, true);
+    assert.equal(probe.accountCount, 9);
+    assert.equal(probe.serverCount, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    server.close();
+  }
+});
+
+test('testConnection uses Promise.allSettled to stay connected on partial timeout and reports gateway reachability when both tables time out', async () => {
+  const http = await import('node:http');
+  const originalFetch = globalThis.fetch;
+
+  const gatewayServer = http.createServer((req, res) => {
+    if (req.url === '/rest/v1/' || req.url === '/rest/v1') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"swagger":"2.0"}');
+      return;
+    }
+    // Hang table queries beyond probe timeout so gateway diagnostic path executes
+    setTimeout(() => {
+      res.writeHead(504);
+      res.end('timeout');
+    }, 10_000);
+  });
+
+  await new Promise<void>((resolve) => gatewayServer.listen(0, '127.0.0.1', resolve));
+  const addr = gatewayServer.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // Part 1: Partial timeout (alix_bot_accounts_vault throws TimeoutError, alix_cluster_servers succeeds)
+    const svcPartial = new SupabaseHybridVault();
+    (svcPartial as any).restRequest = async (_cfg: any, relPath: string) => {
+      if (relPath.startsWith('alix_bot_accounts_vault')) {
+        const err = new Error('The operation was aborted due to timeout');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      return {
+        ok: true,
+        status: 200,
+        data: [{ worker_urls_json: '["https://w1.herokuapp.com"]' }],
+        missingTable: false,
+        errorText: '',
+      };
+    };
+
+    const partial = await svcPartial.testConnection({
+      SUPABASE_URL: baseUrl,
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_partial_test',
+    } as unknown as NodeJS.ProcessEnv);
+    assert.equal(partial.connected, true);
+    assert.equal(partial.serverCount, 1);
+    assert.ok(partial.lastError?.includes('timeout'));
+
+    // Part 2: Both table queries time out, gateway /rest/v1/ answers 200 OK -> clear diagnostic message
+    globalThis.fetch = (async () => {
+      const err = new Error('The operation was aborted due to timeout');
+      err.name = 'TimeoutError';
+      throw err;
+    }) as typeof fetch;
+
+    const svcGw = new SupabaseHybridVault();
+    // Speed up gateway test by stubbing restRequest to reject immediately with TimeoutError
+    (svcGw as any).restRequest = async () => {
+      const err = new Error('The operation was aborted due to timeout');
+      err.name = 'TimeoutError';
+      throw err;
+    };
+    const gwProbe = await svcGw.testConnection({
+      SUPABASE_URL: baseUrl,
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_gw_test',
+    } as unknown as NodeJS.ProcessEnv);
+
+    assert.equal(gwProbe.connected, false);
+    assert.equal(
+      gwProbe.lastError?.includes('Supabase API is reachable and key is valid'),
+      true,
+      `Expected clear gateway diagnostic, got: ${gwProbe.lastError}`
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    gatewayServer.close();
+  }
+});
+
 

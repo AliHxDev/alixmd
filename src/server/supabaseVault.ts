@@ -22,7 +22,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
+import dns from 'node:dns';
+import http from 'node:http';
+import https from 'node:https';
 import { Pool, type PoolConfig } from 'pg';
+
+try {
+  if (typeof dns.setDefaultResultOrder === 'function') {
+    dns.setDefaultResultOrder('ipv4first');
+  }
+} catch {}
 import {
   mergeTenantPlatformSnapshotJson,
   countTenantUsersInSnapshot,
@@ -334,6 +343,151 @@ export function formatSupabaseRestError(
     );
   }
   return sanitizeSupabaseError(detail || `Supabase REST HTTP ${status}`);
+}
+
+export function isSupabaseTimeoutOrNetworkError(err: unknown): boolean {
+  if (!err) return false;
+  const name = String((err as any)?.name || '');
+  const code = String((err as any)?.code || (err as any)?.cause?.code || '');
+  const msg = String((err as any)?.message || err || '');
+  return (
+    name === 'TimeoutError' ||
+    name === 'AbortError' ||
+    /ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_SOCKET/i.test(
+      code
+    ) ||
+    /timeout|timed out|aborted due to timeout|fetch failed|socket hang up|EAI_AGAIN|ENETUNREACH|ECONNRESET/i.test(
+      msg
+    )
+  );
+}
+
+export function fetchSupabaseViaNodeHttp(
+  urlStr: string,
+  init: RequestInit | undefined,
+  options?: { timeoutMs?: number; family?: 4 | 6 }
+): Promise<{ ok: boolean; status: number; text: string; headers: Record<string, string> }> {
+  return new Promise((resolve, reject) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(urlStr);
+    } catch (err) {
+      return reject(err);
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return reject(new Error(`Unsupported protocol: ${parsed.protocol}`));
+    }
+    const isHttps = parsed.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const method = String(init?.method || 'GET').toUpperCase();
+    const timeoutMs = Math.max(1000, options?.timeoutMs ?? 8_500);
+    const outHeaders: Record<string, string> = {
+      Accept: 'application/json',
+      'Accept-Encoding': 'identity',
+      Connection: 'close',
+    };
+    if (init?.headers) {
+      if (init.headers instanceof Headers) {
+        init.headers.forEach((value, key) => {
+          outHeaders[key] = value;
+        });
+      } else if (Array.isArray(init.headers)) {
+        for (const [key, value] of init.headers) {
+          outHeaders[key] = value;
+        }
+      } else {
+        Object.assign(outHeaders, init.headers);
+      }
+    }
+
+    let bodyBuf: Buffer | null = null;
+    if (init?.body !== undefined && init?.body !== null && method !== 'GET' && method !== 'HEAD') {
+      const encoded: Buffer =
+        typeof init.body === 'string'
+          ? Buffer.from(init.body, 'utf8')
+          : Buffer.isBuffer(init.body)
+            ? init.body
+            : init.body instanceof Uint8Array
+              ? Buffer.from(init.body)
+              : Buffer.from(String(init.body), 'utf8');
+      bodyBuf = encoded;
+      outHeaders['Content-Length'] = String(encoded.byteLength);
+    }
+
+    let settled = false;
+    const finishErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const req = transport.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || (isHttps ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method,
+        headers: outHeaders,
+        family: options?.family ?? 4,
+        agent: false,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk) => {
+          if (Buffer.isBuffer(chunk)) chunks.push(chunk);
+          else chunks.push(Buffer.from(chunk));
+        });
+        res.on('end', () => {
+          if (settled) return;
+          settled = true;
+          const status = res.statusCode || 0;
+          const respHeaders: Record<string, string> = {};
+          for (const [k, v] of Object.entries(res.headers || {})) {
+            if (typeof v === 'string') respHeaders[k.toLowerCase()] = v;
+            else if (Array.isArray(v)) respHeaders[k.toLowerCase()] = v.join(', ');
+          }
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            text: Buffer.concat(chunks).toString('utf8'),
+            headers: respHeaders,
+          });
+        });
+        res.on('error', (err) => finishErr(err));
+      }
+    );
+
+    const timer = setTimeout(() => {
+      const err: any = new Error(`IPv4 HTTPS request timed out after ${timeoutMs}ms`);
+      err.name = 'TimeoutError';
+      err.code = 'ETIMEDOUT';
+      req.destroy(err);
+      finishErr(err);
+    }, timeoutMs);
+    if (timer.unref) timer.unref();
+
+    req.on('timeout', () => {
+      const err: any = new Error(`IPv4 HTTPS request timed out after ${timeoutMs}ms`);
+      err.name = 'TimeoutError';
+      err.code = 'ETIMEDOUT';
+      req.destroy(err);
+      finishErr(err);
+    });
+    req.on('error', (err) => {
+      clearTimeout(timer);
+      finishErr(err);
+    });
+    req.on('close', () => {
+      clearTimeout(timer);
+    });
+
+    if (bodyBuf) {
+      req.write(bodyBuf);
+    }
+    req.end();
+  });
 }
 
 export function isLikelySupabasePostgresUrl(raw: string | undefined | null): boolean {
@@ -1186,51 +1340,74 @@ export class SupabaseHybridVault {
   private async restRequest<T = any>(
     cfg: SupabaseVaultConfig,
     relPath: string,
-    init?: RequestInit
+    init?: RequestInit,
+    options?: { timeoutMs?: number; fallbackTimeoutMs?: number }
   ): Promise<{ ok: boolean; status: number; data: T | null; missingTable: boolean; errorText: string }> {
     if (!cfg.restUrl || !cfg.serviceRoleKey) {
       return { ok: false, status: 0, data: null, missingTable: false, errorText: 'REST not configured' };
     }
     const url = `${cfg.restUrl}/rest/v1/${relPath}`;
+    const method = String(init?.method || 'GET').toUpperCase();
+    const includeContentType = method !== 'GET' && method !== 'HEAD';
+    const headers = buildSupabaseRestHeaders(cfg.serviceRoleKey, init?.headers, { includeContentType });
+    const primaryTimeoutMs = options?.timeoutMs ?? 8_000;
+    const fallbackTimeoutMs = options?.fallbackTimeoutMs ?? 12_000;
     let lastThrown: unknown = null;
+
+    const finalizeResponse = (ok: boolean, status: number, text: string) => {
+      if (!ok) {
+        const isHtml = /^<!doctype|<html/i.test(text.trim());
+        const missingTable =
+          (status === 404 && !isHtml) ||
+          /relation .* does not exist|PGRST205|Could not find the table/i.test(text);
+        return {
+          ok: false,
+          status,
+          data: null,
+          missingTable,
+          errorText: formatSupabaseRestError(status, text, cfg.serviceRoleKey),
+        };
+      }
+      let parsed: any = null;
+      if (text.trim()) {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = null;
+        }
+      }
+      return { ok: true, status, data: parsed as T, missingTable: false, errorText: '' };
+    };
+
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const res = await fetch(url, {
-          ...init,
-          headers: buildSupabaseRestHeaders(cfg.serviceRoleKey, init?.headers),
-          signal: AbortSignal.timeout(8_000),
-        });
-        const text = await res.text().catch(() => '');
-        if (!res.ok) {
-          if (attempt === 0 && (res.status >= 500 || res.status === 429)) {
+        if (attempt === 0) {
+          const res = await fetch(url, {
+            ...init,
+            headers,
+            signal: AbortSignal.timeout(primaryTimeoutMs),
+          });
+          const text = await res.text().catch(() => '');
+          if (!res.ok && (res.status >= 500 || res.status === 429)) {
             await new Promise((r) => setTimeout(r, 150));
             continue;
           }
-          const isHtml = /^<!doctype|<html/i.test(text.trim());
-          const missingTable =
-            (res.status === 404 && !isHtml) ||
-            /relation .* does not exist|PGRST205|Could not find the table/i.test(text);
-          return {
-            ok: false,
-            status: res.status,
-            data: null,
-            missingTable,
-            errorText: formatSupabaseRestError(res.status, text, cfg.serviceRoleKey),
-          };
+          return finalizeResponse(res.ok, res.status, text);
         }
-        let parsed: any = null;
-        if (text.trim()) {
-          try {
-            parsed = JSON.parse(text);
-          } catch {
-            parsed = null;
-          }
-        }
-        return { ok: true, status: res.status, data: parsed as T, missingTable: false, errorText: '' };
+
+        // Attempt 1: bypass Node/undici keep-alive pool & IPv6 stalls with a fresh IPv4 socket
+        const fbRes = await fetchSupabaseViaNodeHttp(
+          url,
+          { ...init, headers },
+          { timeoutMs: fallbackTimeoutMs, family: 4 }
+        );
+        return finalizeResponse(fbRes.ok, fbRes.status, fbRes.text);
       } catch (err) {
         lastThrown = err;
         if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, 150));
+          if (!isSupabaseTimeoutOrNetworkError(err)) {
+            await new Promise((r) => setTimeout(r, 150));
+          }
           continue;
         }
       }
@@ -1815,49 +1992,105 @@ export class SupabaseHybridVault {
     }
 
     if (!connected && hasRest) {
-      try {
-        const [accRes, srvRes] = await Promise.all([
-          this.restRequest<Array<{ user_count?: number }>>(
-            cfg,
-            `alix_bot_accounts_vault?scope=eq.${encodeURIComponent(cfg.scope)}&select=user_count&limit=1`,
-            { method: 'GET' }
-          ),
-          this.restRequest<Array<{ worker_urls_json?: string }>>(
-            cfg,
-            `alix_cluster_servers?scope=eq.${encodeURIComponent(cfg.scope)}&select=worker_urls_json&limit=1`,
-            { method: 'GET' }
-          ),
-        ]);
-        if (accRes.missingTable || srvRes.missingTable) {
-          missingTable = true;
-        }
-        if (accRes.ok) {
+      const probeOpts = { timeoutMs: 5_500, fallbackTimeoutMs: 8_500 };
+      const [accSettled, srvSettled] = await Promise.allSettled([
+        this.restRequest<Array<{ user_count?: number }>>(
+          cfg,
+          `alix_bot_accounts_vault?scope=eq.${encodeURIComponent(cfg.scope)}&select=user_count&limit=1`,
+          { method: 'GET' },
+          probeOpts
+        ),
+        this.restRequest<Array<{ worker_urls_json?: string }>>(
+          cfg,
+          `alix_cluster_servers?scope=eq.${encodeURIComponent(cfg.scope)}&select=worker_urls_json&limit=1`,
+          { method: 'GET' },
+          probeOpts
+        ),
+      ]);
+
+      const accRes = accSettled.status === 'fulfilled' ? accSettled.value : null;
+      const srvRes = srvSettled.status === 'fulfilled' ? srvSettled.value : null;
+      const accErr = accSettled.status === 'rejected' ? accSettled.reason : null;
+      const srvErr = srvSettled.status === 'rejected' ? srvSettled.reason : null;
+
+      if (accRes?.missingTable || srvRes?.missingTable) {
+        missingTable = true;
+      }
+
+      const accAuthFailed = Boolean(accRes && (accRes.status === 401 || accRes.status === 403));
+      const srvAuthFailed = Boolean(srvRes && (srvRes.status === 401 || srvRes.status === 403));
+
+      if (accRes?.ok || (srvRes?.ok && !accAuthFailed)) {
+        if (accRes?.ok) {
           const row = Array.isArray(accRes.data) ? accRes.data[0] : null;
           if (row && Number.isFinite(Number(row.user_count))) {
             this.lastKnownAccountCount = Number(row.user_count);
           }
-          if (srvRes.ok) {
-            const srvRow = Array.isArray(srvRes.data) ? srvRes.data[0] : null;
-            if (srvRow?.worker_urls_json) {
-              try {
-                const arr = JSON.parse(srvRow.worker_urls_json);
-                if (Array.isArray(arr)) this.lastKnownServerCount = normalizeServerUrlsList(arr).length;
-              } catch {}
-            }
-          }
-          this.lastAccountsPullFailed = false;
-          this.lastClusterPullFailed = !srvRes.ok;
-          this.lastError = srvRes.ok ? null : sanitizeSupabaseError(srvRes.errorText || `HTTP ${srvRes.status}`);
-          this.needsSqlSetup = missingTable;
-          connected = true;
-        } else {
-          if (missingTable) {
-            this.needsSqlSetup = true;
-          }
-          probeErr = new Error(accRes.errorText || `Supabase REST HTTP ${accRes.status}`);
         }
-      } catch (err) {
-        probeErr = err;
+        if (srvRes?.ok) {
+          const srvRow = Array.isArray(srvRes.data) ? srvRes.data[0] : null;
+          if (srvRow?.worker_urls_json) {
+            try {
+              const arr = JSON.parse(srvRow.worker_urls_json);
+              if (Array.isArray(arr)) this.lastKnownServerCount = normalizeServerUrlsList(arr).length;
+            } catch {}
+          }
+        }
+        this.lastAccountsPullFailed = !accRes?.ok;
+        this.lastClusterPullFailed = !srvRes?.ok;
+        if (accRes?.ok && srvRes?.ok) {
+          this.lastError = null;
+        } else {
+          const partialErr = !accRes?.ok
+            ? accRes?.errorText || sanitizeSupabaseError(accErr)
+            : srvRes?.errorText || sanitizeSupabaseError(srvErr);
+          this.lastError = sanitizeSupabaseError(partialErr);
+        }
+        this.needsSqlSetup = missingTable;
+        connected = true;
+      } else if (accAuthFailed || srvAuthFailed) {
+        const authRes = accAuthFailed ? accRes : srvRes;
+        probeErr = new Error(authRes?.errorText || `Supabase REST HTTP ${authRes?.status}`);
+      } else if (missingTable) {
+        this.needsSqlSetup = true;
+        probeErr = new Error(
+          accRes?.errorText || srvRes?.errorText || 'Supabase tables missing — run supabase_schema.sql.'
+        );
+      } else {
+        const firstErr = accErr || srvErr || (accRes ? new Error(accRes.errorText) : new Error(srvRes?.errorText || 'Supabase probe failed'));
+        // If table probes timed out, run a fast 4s IPv4 gateway check (no Postgres table scan)
+        // to pinpoint whether the issue is network reachability, auth key, or slow Postgres wakeup.
+        if (isSupabaseTimeoutOrNetworkError(firstErr)) {
+          try {
+            const gwRes = await fetchSupabaseViaNodeHttp(
+              `${cfg.restUrl}/rest/v1/`,
+              {
+                method: 'GET',
+                headers: buildSupabaseRestHeaders(cfg.serviceRoleKey!, undefined, {
+                  includeContentType: false,
+                }),
+              },
+              { timeoutMs: 4_000, family: 4 }
+            );
+            if (gwRes.status === 401 || gwRes.status === 403) {
+              probeErr = new Error(formatSupabaseRestError(gwRes.status, gwRes.text, cfg.serviceRoleKey));
+            } else if (gwRes.ok) {
+              probeErr = new Error(
+                'Supabase API is reachable and key is valid, but database table query timed out (Postgres DB may be waking up or busy).'
+              );
+            } else {
+              probeErr = new Error(
+                `Connection to ${cfg.hostLabel || 'Supabase'} timed out on table query (gateway HTTP ${gwRes.status}).`
+              );
+            }
+          } catch (gwErr) {
+            probeErr = new Error(
+              `Connection to ${cfg.hostLabel || 'Supabase'} timed out from server over fetch & IPv4 HTTPS (${sanitizeSupabaseError(gwErr)}).`
+            );
+          }
+        } else {
+          probeErr = firstErr;
+        }
       }
     }
 
@@ -1932,27 +2165,43 @@ export class SupabaseHybridVault {
     }
 
     if (cfg.restUrl && cfg.serviceRoleKey && !this.useFallbackForSessions) {
+      const url = `${cfg.restUrl}/rest/v1/alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&select=phone`;
+      const headers = buildSupabaseRestHeaders(
+        cfg.serviceRoleKey,
+        { Prefer: 'count=exact' },
+        { includeContentType: false }
+      );
+      const parseRange = (range: string) => {
+        const slashIdx = range.indexOf('/');
+        if (slashIdx === -1) return null;
+        const total = parseInt(range.slice(slashIdx + 1), 10);
+        return Number.isFinite(total) && total >= 0 ? total : null;
+      };
       try {
-        const url = `${cfg.restUrl}/rest/v1/alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&select=phone`;
         const res = await fetch(url, {
           method: 'HEAD',
-          headers: buildSupabaseRestHeaders(
-            cfg.serviceRoleKey,
-            { Prefer: 'count=exact' },
-            { includeContentType: false }
-          ),
-          signal: AbortSignal.timeout(8000),
+          headers,
+          signal: AbortSignal.timeout(6_000),
         });
-        const range = res.headers.get('content-range') || '';
-        const slashIdx = range.indexOf('/');
-        if (slashIdx !== -1) {
-          const total = parseInt(range.slice(slashIdx + 1), 10);
-          if (Number.isFinite(total) && total >= 0) {
+        const total = parseRange(res.headers.get('content-range') || '');
+        if (total !== null) {
+          this.incrementalSessionCount = Math.max(total, this.incrementalSessionCount);
+          return this.incrementalSessionCount;
+        }
+      } catch {
+        try {
+          const fbRes = await fetchSupabaseViaNodeHttp(
+            url,
+            { method: 'HEAD', headers },
+            { timeoutMs: 8_000, family: 4 }
+          );
+          const total = parseRange(fbRes.headers['content-range'] || '');
+          if (total !== null) {
             this.incrementalSessionCount = Math.max(total, this.incrementalSessionCount);
             return this.incrementalSessionCount;
           }
-        }
-      } catch {}
+        } catch {}
+      }
     }
 
     return this.incrementalSessionCount;
