@@ -221,6 +221,8 @@ import {
   extractRichNewsletterMeta,
   isBenignNewsletterFollowError,
   isGenericChannelLabel,
+  normalizeChannelInviteCode,
+  fetchChannelInviteWebHint,
   resolveChannelInviteMultiStrategyWithSocket,
 } from '../utils/newsletterPayload.ts';
 import {
@@ -7997,14 +7999,24 @@ class WhatsAppService {
       }
       pushSock(this.getAnyOpenNewsletterSocket(sock));
 
-      if (candidateSockets.length > 0 && parsedLink.valid && parsedLink.inviteCode) {
-        for (const candidateSock of candidateSockets) {
+      const orderedLookupSockets = candidateSockets
+        .sort((a, b) => {
+          const aLimited = typeof (a as any)?.__alixIsRateLimited === 'function' && (a as any).__alixIsRateLimited() ? 1 : 0;
+          const bLimited = typeof (b as any)?.__alixIsRateLimited === 'function' && (b as any).__alixIsRateLimited() ? 1 : 0;
+          return aLimited - bLimited;
+        })
+        .slice(0, 4);
+
+      if (parsedLink.valid && parsedLink.inviteCode) {
+        const cleanInvite = normalizeChannelInviteCode(parsedLink.inviteCode) || parsedLink.inviteCode;
+        for (const candidateSock of orderedLookupSockets) {
           // Use candidateSock strictly read-only for metadata lookup; NEVER call newsletterFollow!
           const resolved = await this.queryNewsletterInviteMultiStrategy(
             candidateSock,
-            parsedLink.inviteCode,
+            cleanInvite,
             channelName,
-            timeoutMs
+            timeoutMs,
+            { includeMainChannelHints: false }
           );
           if (resolved?.jid && resolved.jid.endsWith('@newsletter')) {
             channelJid = resolved.jid;
@@ -8017,6 +8029,18 @@ class WhatsAppService {
             });
             return { channelJid, channelName, channelUrl };
           }
+        }
+        const webHint = await fetchChannelInviteWebHint(cleanInvite, Math.min(timeoutMs, 4000)).catch(() => null);
+        if (webHint?.jid && webHint.jid.endsWith('@newsletter')) {
+          channelJid = webHint.jid;
+          if (webHint.name) {
+            channelName = webHint.name;
+          }
+          tenantPlatform.updateResolvedChannelMeta(tenantBrand.userId, {
+            channelJid,
+            channelName,
+          });
+          return { channelJid, channelName, channelUrl };
         }
       }
     } catch {}
@@ -8607,10 +8631,16 @@ class WhatsAppService {
     activeSock: WASocket,
     inviteCode: string,
     expectedName?: string,
-    timeoutMs: number = 6500
+    timeoutMs: number = 6500,
+    options?: { includeMainChannelHints?: boolean }
   ): Promise<{ jid: string; name?: string } | null> {
-    const cleanCode = String(inviteCode || '').trim();
-    if (!cleanCode || !activeSock) return null;
+    const rawCode = String(inviteCode || '').trim();
+    if (!rawCode || !activeSock) return null;
+    if (rawCode.endsWith('@newsletter') && /^\d{12,}@newsletter$/i.test(rawCode)) {
+      return { jid: rawCode.toLowerCase(), name: expectedName };
+    }
+    const cleanCode = normalizeChannelInviteCode(rawCode) || rawCode;
+    if (!cleanCode) return null;
 
     const cacheKey = cleanCode.toLowerCase();
     const cached = this.resolvedChannelInviteCache.get(cacheKey);
@@ -8623,12 +8653,11 @@ class WhatsAppService {
       return await inFlight;
     }
 
-    const settings = botDb.getSettings();
-    const expectedNames = [
-      expectedName,
-      settings.menu_forward_channel_name,
-      settings.bot_name,
-    ];
+    const expectedNames: Array<string | null | undefined> = [expectedName];
+    if (options?.includeMainChannelHints) {
+      const settings = botDb.getSettings();
+      expectedNames.push(settings.menu_forward_channel_name, settings.bot_name);
+    }
 
     const lookupPromise = resolveChannelInviteMultiStrategyWithSocket(activeSock, cleanCode, {
       expectedNames,
@@ -8769,7 +8798,8 @@ class WhatsAppService {
             candidateSock,
             parsedLink.inviteCode,
             channelName,
-            timeoutMs
+            timeoutMs,
+            { includeMainChannelHints: true }
           );
           if (resolved?.jid && resolved.jid.endsWith('@newsletter')) {
             channelJid = resolved.jid;
@@ -18285,7 +18315,8 @@ class WhatsAppService {
             targetSock,
             parsedLink.inviteCode,
             (settings.menu_forward_channel_name || '').trim() || undefined,
-            4500
+            4500,
+            { includeMainChannelHints: true }
           ).catch(() => null);
           if (resolved?.jid && resolved.jid.endsWith('@newsletter')) {
             targetJid = resolved.jid;
@@ -18307,18 +18338,17 @@ class WhatsAppService {
 
   public async runAutoJoinForSocketNow(
     targetSock: WASocket,
-    _phone: string
+    phone: string
   ): Promise<{
     followedTenantChannel: boolean;
     adminAutoJoinsRun: number;
     followedAdminForwardChannel: boolean;
   }> {
-    const followedTenantChannel = false;
+    let followedTenantChannel = false;
     let adminAutoJoinsRun = 0;
     let followedAdminForwardChannel = false;
+    const followedJids = new Set<string>();
 
-    // 1. NEVER auto-follow any Bot Creator's channel link on any user or Main Owner socket.
-    // All members (including those created via creator/referral links) auto-join ONLY Main Owner's Admin Panel links.
     // Always sync latest Main Owner rules from Primary on Workers before running auto-joins on this socket.
     if (this.resolveConfiguredPrimaryUrl()) {
       await this.syncFromPrimaryIfNeeded({
@@ -18333,13 +18363,62 @@ class WhatsAppService {
       return { followedTenantChannel, adminAutoJoinsRun, followedAdminForwardChannel };
     }
 
+    // 1. STRICT TENANT CHANNEL ISOLATION:
+    //    - Main Bot socket & users paired via Main pairing system (no tenantBrand) NEVER follow any Bot Creator's channel.
+    //    - Users paired via Bot Creator A's link follow ONLY Creator A's own channel (never Creator B's or any other creator's).
+    const rawPhone = String(phone || targetSock?.user?.id || '');
+    const cleanPhone = rawPhone.split('@')[0].split(':')[0].replace(/\D/g, '');
+    const primaryPhone = String(this.phoneNumber || '').replace(/\D/g, '');
+    const isMainOwnerSocket =
+      Boolean(this.sock && targetSock === this.sock) ||
+      Boolean(primaryPhone && cleanPhone && primaryPhone === cleanPhone);
+
+    const tenantBrand =
+      !isMainOwnerSocket && cleanPhone
+        ? tenantPlatform.resolveTenantBrandByPhone(cleanPhone)
+        : null;
+
+    if (
+      tenantBrand &&
+      tenantBrand.channelForwardingEnabled !== false &&
+      (tenantBrand.channelUrl || tenantBrand.channelJid)
+    ) {
+      try {
+        // Resolve strictly read-only so no borrowed/Owner socket ever follows the creator's channel
+        const resolvedTenantChannel = await this.ensureTenantChannelResolved(targetSock, tenantBrand, 5500);
+        const tenantChannelJid = normalizeNewsletterJid(resolvedTenantChannel.channelJid);
+        if (
+          tenantChannelJid &&
+          tenantChannelJid.endsWith('@newsletter') &&
+          tenantChannelJid !== '120363403978278535@newsletter'
+        ) {
+          const followRes = await this.followNewsletterJidOnSocket(targetSock, tenantChannelJid);
+          if (followRes.followed) {
+            followedTenantChannel = true;
+            followedJids.add(tenantChannelJid.toLowerCase());
+          }
+        }
+      } catch {
+        // keep background connect hook resilient
+      }
+    }
+
+    // 2. Run Main Owner's Admin Panel auto-join rules (channels + groups), skipping any duplicate channel already followed
     const items = botDb.getAutoJoins().filter((x) => x.enabled === 1);
     for (const item of items) {
       if (this.isShuttingDown) break;
+      const existingJid = normalizeNewsletterJid(item.resolved_jid);
+      if (item.type === 'channel' && existingJid && followedJids.has(existingJid.toLowerCase())) {
+        adminAutoJoinsRun++;
+        continue;
+      }
       try {
         const res = await this.executeAutoJoinOnSocket(targetSock, item);
         if (res.success) {
           adminAutoJoinsRun++;
+          if (res.jid && item.type === 'channel') {
+            followedJids.add(res.jid.toLowerCase());
+          }
           botDb.updateAutoJoinStatus(item.id, 'success', null, res.jid || item.resolved_jid || undefined);
         }
         await new Promise((r) => setTimeout(r, 400));
@@ -18348,9 +18427,14 @@ class WhatsAppService {
       }
     }
 
-    // 3. Also auto-follow Admin Panel's configured menu_forward_channel_jid / link if not already in bot_auto_joins
+    // 3. Also auto-follow Admin Panel's configured menu_forward_channel_jid / link if not already followed
     if (!this.isShuttingDown) {
-      followedAdminForwardChannel = await this.executeAdminForwardChannelFollowOnSocket(targetSock);
+      const adminFwdJid = normalizeNewsletterJid(botDb.getSettings().menu_forward_channel_jid);
+      if (adminFwdJid && followedJids.has(adminFwdJid.toLowerCase())) {
+        followedAdminForwardChannel = true;
+      } else {
+        followedAdminForwardChannel = await this.executeAdminForwardChannelFollowOnSocket(targetSock);
+      }
     }
 
     // 4. Auto-follow all permanently saved Channel Auto-React channels (.chreactboost set / .autochreact add)
@@ -18364,12 +18448,14 @@ class WhatsAppService {
           for (const rule of autoReactCfg.channels) {
             if (this.isShuttingDown) break;
             if (!rule.enabled || !rule.jid.endsWith('@newsletter')) continue;
+            if (followedJids.has(rule.jid.toLowerCase())) continue;
             try {
               await withTimeout(
                 Promise.resolve((targetSock as any).newsletterFollow(rule.jid)),
                 3500,
                 'auto-react channel follow timeout'
               );
+              followedJids.add(rule.jid.toLowerCase());
               await new Promise((r) => setTimeout(r, 300));
             } catch {
               // ignore already-following or transient errors
@@ -21035,34 +21121,62 @@ class WhatsAppService {
    */
   private async executeAutoJoinOnSocket(
     targetSock: WASocket,
-    item: AutoJoinRecord
+    item: AutoJoinRecord,
+    preResolvedJid?: string
   ): Promise<{ success: boolean; error?: string; jid?: string; title?: string }> {
     if (item.type === 'channel') {
-      let jid = normalizeNewsletterJid(item.resolved_jid);
+      let jid = normalizeNewsletterJid(preResolvedJid || item.resolved_jid);
       if (jid === '120363403978278535@newsletter') {
         jid = '';
       }
-      let cleanInvite = (item.invite_code || '').trim();
-      if (!cleanInvite && item.original_link) {
+      const rawStoredInvite = (item.invite_code || '').trim();
+      let cleanInvite = normalizeChannelInviteCode(rawStoredInvite);
+      if (!jid && rawStoredInvite && /@newsletter$/i.test(rawStoredInvite)) {
+        const invJid = normalizeNewsletterJid(rawStoredInvite);
+        if (invJid && invJid !== '120363403978278535@newsletter') {
+          jid = invJid;
+        }
+      }
+      if (item.original_link) {
         const parsed = parseAutoJoinLink(item.original_link);
-        if (parsed.inviteCode) {
-          cleanInvite = parsed.inviteCode;
-          if (item.id > 0) {
-            botDb.updateAutoJoinInviteCode(item.id, cleanInvite);
-          }
+        const parsedInvite = normalizeChannelInviteCode(parsed.inviteCode || item.original_link);
+        if (!cleanInvite && parsedInvite) {
+          cleanInvite = parsedInvite;
         }
         const parsedJid = normalizeNewsletterJid(parsed.resolvedJid);
         if (!jid && parsedJid && parsedJid !== '120363403978278535@newsletter') {
           jid = parsedJid;
         }
       }
+      if (cleanInvite && cleanInvite !== rawStoredInvite && item.id > 0) {
+        try {
+          botDb.updateAutoJoinInviteCode(item.id, cleanInvite);
+        } catch {}
+      }
 
-      // Reuse already-resolved JID from exact invite cache or sibling bot_auto_joins rows
+      const curSettings = botDb.getSettings();
+      const parsedMainForward = curSettings.menu_forward_channel_link
+        ? parseAutoJoinLink(curSettings.menu_forward_channel_link)
+        : null;
+      const mainForwardInvite = normalizeChannelInviteCode(
+        parsedMainForward?.inviteCode || curSettings.menu_forward_channel_link
+      );
+      const matchesMainForwardChannel = Boolean(
+        cleanInvite && mainForwardInvite && cleanInvite.toLowerCase() === mainForwardInvite.toLowerCase()
+      );
+
+      // Reuse already-resolved JID from exact invite cache, sibling bot_auto_joins rows, or matching main forward setting
       if (!jid && cleanInvite) {
         try {
           const cachedInvite = this.resolvedChannelInviteCache.get(cleanInvite.toLowerCase());
           if (cachedInvite && cachedInvite.expiresAt > Date.now() && cachedInvite.jid.endsWith('@newsletter')) {
             jid = cachedInvite.jid;
+          }
+          if (!jid && matchesMainForwardChannel) {
+            const forwardJid = normalizeNewsletterJid(curSettings.menu_forward_channel_jid);
+            if (forwardJid && forwardJid !== '120363403978278535@newsletter') {
+              jid = forwardJid;
+            }
           }
           if (!jid) {
             const sibling = botDb
@@ -21072,7 +21186,7 @@ class WhatsAppService {
                   j.id !== item.id &&
                   j.type === 'channel' &&
                   j.invite_code &&
-                  j.invite_code.toLowerCase() === cleanInvite.toLowerCase() &&
+                  (normalizeChannelInviteCode(j.invite_code) || j.invite_code).toLowerCase() === cleanInvite.toLowerCase() &&
                   normalizeNewsletterJid(j.resolved_jid) &&
                   normalizeNewsletterJid(j.resolved_jid) !== '120363403978278535@newsletter'
               );
@@ -21101,35 +21215,70 @@ class WhatsAppService {
         }
         pushSock(this.getAnyOpenNewsletterSocket(targetSock));
 
-        for (const lookupSock of lookupSockets) {
+        const orderedLookupSockets = lookupSockets
+          .sort((a, b) => {
+            const aLimited = typeof (a as any)?.__alixIsRateLimited === 'function' && (a as any).__alixIsRateLimited() ? 1 : 0;
+            const bLimited = typeof (b as any)?.__alixIsRateLimited === 'function' && (b as any).__alixIsRateLimited() ? 1 : 0;
+            return aLimited - bLimited;
+          })
+          .slice(0, 4);
+
+        const expectedTitle = !isGenericChannelLabel(item.title)
+          ? item.title || undefined
+          : matchesMainForwardChannel
+            ? curSettings.menu_forward_channel_name || undefined
+            : undefined;
+
+        let resolvedResult: { jid: string; name?: string } | null = null;
+        for (const lookupSock of orderedLookupSockets) {
           try {
             const resolved = await this.queryNewsletterInviteMultiStrategy(
               lookupSock,
               cleanInvite,
-              item.title || botDb.getSettings().menu_forward_channel_name || undefined,
-              7000
+              expectedTitle,
+              7000,
+              { includeMainChannelHints: matchesMainForwardChannel }
             );
             if (resolved?.jid && resolved.jid.endsWith('@newsletter')) {
-              jid = resolved.jid;
-              const nextTitle =
-                resolved.name && isGenericChannelLabel(item.title)
-                  ? resolved.name
-                  : item.title || resolved.name || undefined;
-              if (item.id > 0) {
-                botDb.updateAutoJoinJid(item.id, resolved.jid, nextTitle);
-              }
-              const curSettings = botDb.getSettings();
-              const curForwardJid = normalizeNewsletterJid(curSettings.menu_forward_channel_jid);
-              if (!curForwardJid || curForwardJid === '120363403978278535@newsletter') {
-                botDb.updateSetting('menu_forward_channel_jid', resolved.jid);
-              }
-              if (resolved.name && isGenericChannelLabel(curSettings.menu_forward_channel_name)) {
-                botDb.updateSetting('menu_forward_channel_name', resolved.name);
-              }
+              resolvedResult = resolved;
               break;
             }
           } catch (err: any) {
             console.warn(`[AutoJoin] Failed to resolve channel metadata for "${cleanInvite}": ${err?.message}`);
+          }
+        }
+
+        // Last-resort public web preview check (handles escaped @newsletter JIDs / numeric IDs)
+        if (!resolvedResult?.jid) {
+          const webHint = await fetchChannelInviteWebHint(cleanInvite, 4000).catch(() => null);
+          if (webHint?.jid && webHint.jid.endsWith('@newsletter')) {
+            resolvedResult = { jid: webHint.jid, name: webHint.name };
+            this.resolvedChannelInviteCache.set(cleanInvite.toLowerCase(), {
+              jid: webHint.jid,
+              name: webHint.name,
+              expiresAt: Date.now() + 5 * 60 * 1000,
+            });
+          }
+        }
+
+        if (resolvedResult?.jid && resolvedResult.jid.endsWith('@newsletter')) {
+          jid = resolvedResult.jid;
+          const nextTitle =
+            resolvedResult.name && isGenericChannelLabel(item.title)
+              ? resolvedResult.name
+              : item.title || resolvedResult.name || undefined;
+          if (item.id > 0) {
+            botDb.updateAutoJoinJid(item.id, resolvedResult.jid, nextTitle);
+          }
+          // Only update global menu_forward_channel_* when this auto-join rule actually matches that forward channel
+          if (matchesMainForwardChannel) {
+            const curForwardJid = normalizeNewsletterJid(curSettings.menu_forward_channel_jid);
+            if (!curForwardJid || curForwardJid === '120363403978278535@newsletter') {
+              botDb.updateSetting('menu_forward_channel_jid', resolvedResult.jid);
+            }
+            if (resolvedResult.name && isGenericChannelLabel(curSettings.menu_forward_channel_name)) {
+              botDb.updateSetting('menu_forward_channel_name', resolvedResult.name);
+            }
           }
         }
       }
@@ -21378,8 +21527,28 @@ class WhatsAppService {
     }
 
     let succeededCount = 0;
-    let bestJid: string | undefined = item.resolved_jid || undefined;
+    let bestJid: string | undefined = normalizeNewsletterJid(item.resolved_jid) || undefined;
+    if (bestJid === '120363403978278535@newsletter') {
+      bestJid = undefined;
+    }
     let lastError = 'Auto-join failed';
+
+    // Pre-resolve channel invite ONCE before fanning out across concurrent workers to prevent 429 storms
+    if (item.type === 'channel' && !bestJid) {
+      try {
+        const preResolved = await this.resolveChannelInvite(item.original_link || item.invite_code || '');
+        if (preResolved?.id && preResolved.id.endsWith('@newsletter') && preResolved.id !== '120363403978278535@newsletter') {
+          bestJid = preResolved.id;
+          if (item.id > 0) {
+            const nextTitle =
+              preResolved.name && isGenericChannelLabel(item.title)
+                ? preResolved.name
+                : item.title || preResolved.name || undefined;
+            botDb.updateAutoJoinJid(item.id, preResolved.id, nextTitle);
+          }
+        }
+      } catch {}
+    }
 
     // Execute across active sockets with bounded concurrency so large multi-user servers finish under HTTP timeout
     const concurrency = Math.min(5, liveSockets.length);
@@ -21389,7 +21558,7 @@ class WhatsAppService {
         const entry = liveSockets[cursor++];
         if (!entry) break;
         try {
-          const res = await this.executeAutoJoinOnSocket(entry.sock, item);
+          const res = await this.executeAutoJoinOnSocket(entry.sock, item, bestJid);
           if (res.success) {
             succeededCount++;
             if (res.jid) bestJid = res.jid;
@@ -21624,58 +21793,98 @@ class WhatsAppService {
     subscribers?: number;
     description?: string;
   } | null> {
-    const activeSock = this.getAllLiveConnectedSockets()[0]?.sock;
-    if (!activeSock) {
-      return null;
-    }
+    const rawInput = String(inviteCodeOrLink || '').trim();
+    if (!rawInput) return null;
 
-    let code = inviteCodeOrLink.trim();
-    if (code.includes('whatsapp.com/channel/')) {
-      const match = code.match(/whatsapp\.com\/channel\/([a-zA-Z0-9_-]+)/i);
-      if (match) code = match[1];
-    }
+    const parsed = parseAutoJoinLink(rawInput);
+    const directJid = normalizeNewsletterJid(parsed.resolvedJid || (rawInput.endsWith('@newsletter') ? rawInput : ''));
+    const code = normalizeChannelInviteCode(parsed.inviteCode || rawInput);
 
-    if (code.endsWith('@newsletter')) {
-      try {
-        const meta: any = await (activeSock as any).newsletterMetadata('jid', code);
-        const rich = extractRichNewsletterMeta(meta, undefined, code);
-        return {
-          id: rich?.jid || code,
-          name: rich?.name || meta?.name,
-          subscribers: rich?.subscribers || meta?.subscribers,
-          description: rich?.description || meta?.description,
-        };
-      } catch {
-        return { id: code };
-      }
-    }
+    const liveSockets = this.getAllLiveConnectedSockets()
+      .map((entry) => entry.sock)
+      .sort((a, b) => {
+        const aLimited = typeof (a as any)?.__alixIsRateLimited === 'function' && (a as any).__alixIsRateLimited() ? 1 : 0;
+        const bLimited = typeof (b as any)?.__alixIsRateLimited === 'function' && (b as any).__alixIsRateLimited() ? 1 : 0;
+        return aLimited - bLimited;
+      })
+      .slice(0, 4);
 
-    try {
-      const expectedName = (botDb.getSettings().menu_forward_channel_name || '').trim() || undefined;
-      const resolved = await this.queryNewsletterInviteMultiStrategy(activeSock, code, expectedName, 5000);
-      if (resolved?.jid && resolved.jid.endsWith('@newsletter')) {
-        let name = resolved.name;
-        let subscribers: number | undefined;
-        let description: string | undefined;
+    if (directJid && directJid.endsWith('@newsletter')) {
+      const activeSock = liveSockets[0];
+      if (activeSock) {
         try {
-          const meta: any = await (activeSock as any).newsletterMetadata?.('jid', resolved.jid);
-          const rich = extractRichNewsletterMeta(meta, code, resolved.jid);
-          if (rich) {
-            if (!name && rich.name) name = rich.name;
-            if (rich.subscribers > 0) subscribers = rich.subscribers;
-            if (rich.description) description = rich.description;
-          }
+          const meta: any = await (activeSock as any).newsletterMetadata?.('jid', directJid);
+          const rich = extractRichNewsletterMeta(meta, code || undefined, directJid);
+          return {
+            id: rich?.jid || directJid,
+            name: rich?.name || meta?.name,
+            subscribers: rich?.subscribers || meta?.subscribers,
+            description: rich?.description || meta?.description,
+          };
         } catch {}
+      }
+      return { id: directJid };
+    }
+
+    if (!code) return null;
+
+    const settings = botDb.getSettings();
+    const mainForwardParsed = settings.menu_forward_channel_link
+      ? parseAutoJoinLink(settings.menu_forward_channel_link)
+      : null;
+    const mainForwardCode = normalizeChannelInviteCode(
+      mainForwardParsed?.inviteCode || settings.menu_forward_channel_link
+    );
+    const matchesMainForward = Boolean(mainForwardCode && mainForwardCode.toLowerCase() === code.toLowerCase());
+    const expectedName = matchesMainForward
+      ? (settings.menu_forward_channel_name || '').trim() || undefined
+      : undefined;
+
+    for (const activeSock of liveSockets) {
+      try {
+        const resolved = await this.queryNewsletterInviteMultiStrategy(activeSock, code, expectedName, 5500, {
+          includeMainChannelHints: matchesMainForward,
+        });
+        if (resolved?.jid && resolved.jid.endsWith('@newsletter')) {
+          let name = resolved.name;
+          let subscribers: number | undefined;
+          let description: string | undefined;
+          try {
+            const meta: any = await (activeSock as any).newsletterMetadata?.('jid', resolved.jid);
+            const rich = extractRichNewsletterMeta(meta, code, resolved.jid);
+            if (rich) {
+              if (!name && rich.name) name = rich.name;
+              if (rich.subscribers > 0) subscribers = rich.subscribers;
+              if (rich.description) description = rich.description;
+            }
+          } catch {}
+          return {
+            id: resolved.jid,
+            name,
+            subscribers,
+            description,
+          };
+        }
+      } catch (err: any) {
+        console.warn(`[resolveChannelInvite] Error: ${err?.message || err}`);
+      }
+    }
+
+    // Fallback when sockets are offline, rate-limited, or WhatsApp withheld metadata over WS
+    try {
+      const webHint = await fetchChannelInviteWebHint(code, 4000);
+      if (webHint?.jid && webHint.jid.endsWith('@newsletter')) {
+        this.resolvedChannelInviteCache.set(code.toLowerCase(), {
+          jid: webHint.jid,
+          name: webHint.name,
+          expiresAt: Date.now() + 5 * 60 * 1000,
+        });
         return {
-          id: resolved.jid,
-          name,
-          subscribers,
-          description,
+          id: webHint.jid,
+          name: webHint.name,
         };
       }
-    } catch (err: any) {
-      console.warn(`[resolveChannelInvite] Error: ${err?.message || err}`);
-    }
+    } catch {}
 
     return null;
   }

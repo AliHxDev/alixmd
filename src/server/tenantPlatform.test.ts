@@ -865,31 +865,59 @@ test('Admin registry shows all created bots + Link 1 details without cross-tenan
   }
 });
 
-test('Link 1 socket runs Admin Panel auto-joins + own channel, while Owner Main Bot NEVER follows creator channels', async () => {
+test('Strict Bot Creator channel auto-join isolation: only users paired via a creator link join that creator channel', async () => {
   const { botDb } = await import('./db.ts');
   const { whatsappService } = await import('./whatsapp.ts');
 
   const suffix = `${Date.now().toString().slice(-5)}g`;
-  const creator = tenantPlatform.registerUser({
-    username: `iso_${suffix}`,
-    email: `iso_${suffix}@example.com`,
+  const creatorA = tenantPlatform.registerUser({
+    username: `isoa_${suffix}`,
+    email: `isoa_${suffix}@example.com`,
     password: 'PasswordIso123!',
   });
-  const link1Phone = `92319${suffix.slice(0, 5)}19`;
-  const creatorChannelJid = `12036388${suffix.slice(0, 5)}888@newsletter`;
+  const creatorB = tenantPlatform.registerUser({
+    username: `isob_${suffix}`,
+    email: `isob_${suffix}@example.com`,
+    password: 'PasswordIso123!',
+  });
+
+  const phoneA = `92319${suffix.slice(0, 5)}19`;
+  const phoneB = `92318${suffix.slice(0, 5)}18`;
+  const mainUserPhone = `92317${suffix.slice(0, 5)}17`;
+  const creatorAChannelJid = `12036388${suffix.slice(0, 5)}881@newsletter`;
+  const creatorBChannelJid = `12036388${suffix.slice(0, 5)}882@newsletter`;
   const adminAutoJoinJid = `12036377${suffix.slice(0, 5)}777@newsletter`;
   const adminForwardJid = `12036366${suffix.slice(0, 5)}666@newsletter`;
 
-  tenantPlatform.upsertBotConfiguration(creator.user.id, {
-    bot_name: 'ISOLATED CREATOR BOT',
-    owner_name: 'Iso Owner',
-    custom_slug: `iso-bot-${suffix}`,
-    whatsapp_number: link1Phone,
-    channel_url: `https://whatsapp.com/channel/0029VbIso${suffix}`,
-    channel_jid: creatorChannelJid,
-    channel_name: 'Iso Creator Channel',
+  tenantPlatform.upsertBotConfiguration(creatorA.user.id, {
+    bot_name: 'ISOLATED CREATOR A',
+    owner_name: 'Iso Owner A',
+    custom_slug: `iso-a-${suffix}`,
+    whatsapp_number: phoneA,
+    channel_url: `https://whatsapp.com/channel/0029VbIsoA${suffix}`,
+    channel_jid: creatorAChannelJid,
+    channel_name: 'Iso Creator A Channel',
     wizard_completed: true,
   });
+  tenantPlatform.recordPhonePairedForTenant(creatorA.user.id, phoneA, 'Server 1');
+
+  tenantPlatform.upsertBotConfiguration(creatorB.user.id, {
+    bot_name: 'ISOLATED CREATOR B',
+    owner_name: 'Iso Owner B',
+    custom_slug: `iso-b-${suffix}`,
+    whatsapp_number: phoneB,
+    channel_url: `https://whatsapp.com/channel/0029VbIsoB${suffix}`,
+    channel_jid: creatorBChannelJid,
+    channel_name: 'Iso Creator B Channel',
+    wizard_completed: true,
+  });
+  tenantPlatform.recordPhonePairedForTenant(creatorB.user.id, phoneB, 'Server 1');
+
+  // Verify saving creator channels never pollutes global bot_auto_joins
+  assert.ok(
+    !botDb.getAutoJoins().some((j) => j.resolved_jid === creatorAChannelJid || j.resolved_jid === creatorBChannelJid),
+    'Creator channel links must never leak into global bot_auto_joins'
+  );
 
   const adminItem = botDb.createAutoJoin({
     type: 'channel',
@@ -907,22 +935,30 @@ test('Link 1 socket runs Admin Panel auto-joins + own channel, while Owner Main 
   botDb.updateSetting('menu_forward_channel_enabled', 'true');
   botDb.updateSetting('menu_forward_channel_jid', adminForwardJid);
 
-  const tenantFollowed: string[] = [];
+  const followedA: string[] = [];
+  const followedB: string[] = [];
+  const followedMainUser: string[] = [];
   const ownerFollowed: string[] = [];
 
-  const mockTenantSock: any = {
-    user: { id: `${link1Phone}@s.whatsapp.net` },
-    newsletterFollow: async (jid: string) => {
-      tenantFollowed.push(jid);
-    },
+  const mockSockA: any = {
+    user: { id: `${phoneA}@s.whatsapp.net` },
+    newsletterFollow: async (jid: string) => { followedA.push(jid); },
+    newsletterUnmute: async () => {},
+  };
+  const mockSockB: any = {
+    user: { id: `${phoneB}@s.whatsapp.net` },
+    newsletterFollow: async (jid: string) => { followedB.push(jid); },
+    newsletterUnmute: async () => {},
+  };
+  const mockMainUserSock: any = {
+    user: { id: `${mainUserPhone}@s.whatsapp.net` },
+    newsletterFollow: async (jid: string) => { followedMainUser.push(jid); },
     newsletterUnmute: async () => {},
   };
 
   const mockOwnerSock: any = {
     user: { id: '923402748529@s.whatsapp.net' },
-    newsletterFollow: async (jid: string) => {
-      ownerFollowed.push(jid);
-    },
+    newsletterFollow: async (jid: string) => { ownerFollowed.push(jid); },
     newsletterUnmute: async () => {},
     query: async () => ({
       tag: 'iq',
@@ -948,25 +984,55 @@ test('Link 1 socket runs Admin Panel auto-joins + own channel, while Owner Main 
 
   const prevPrimarySock = (whatsappService as any).sock;
   try {
-    // 1. Link 1 pair MUST run Main Owner Admin auto-joins + Admin menu_forward_channel_jid,
-    // and MUST NEVER auto-follow the Bot Creator's channel link.
-    const summary = await whatsappService.runAutoJoinForSocketNow(mockTenantSock, link1Phone);
-    assert.equal(summary.followedTenantChannel, false);
-    assert.ok(summary.adminAutoJoinsRun >= 1);
-    assert.equal(summary.followedAdminForwardChannel, true);
-    assert.ok(!tenantFollowed.includes(creatorChannelJid));
-    assert.ok(tenantFollowed.includes(adminAutoJoinJid));
-    assert.ok(tenantFollowed.includes(adminForwardJid));
-    assert.equal(ownerFollowed.length, 0);
-
-    // 2. Even when ensureTenantChannelResolved resolves creator's invite JID via read-only lookup,
-    // NEITHER the creator's socket NOR Owner's Main Bot socket EVER calls newsletterFollow for creator's channel!
     (whatsappService as any).sock = mockOwnerSock;
+
+    // 1. User paired via Creator A's link follows Creator A's channel + Admin links, NEVER Creator B's
+    const summaryA = await whatsappService.runAutoJoinForSocketNow(mockSockA, phoneA);
+    assert.equal(summaryA.followedTenantChannel, true);
+    assert.ok(followedA.includes(creatorAChannelJid));
+    assert.ok(!followedA.includes(creatorBChannelJid));
+    assert.ok(followedA.includes(adminAutoJoinJid));
+    assert.ok(followedA.includes(adminForwardJid));
+
+    // 2. User paired via Creator B's link follows Creator B's channel + Admin links, NEVER Creator A's
+    const summaryB = await whatsappService.runAutoJoinForSocketNow(mockSockB, phoneB);
+    assert.equal(summaryB.followedTenantChannel, true);
+    assert.ok(followedB.includes(creatorBChannelJid));
+    assert.ok(!followedB.includes(creatorAChannelJid));
+    assert.ok(followedB.includes(adminAutoJoinJid));
+    assert.ok(followedB.includes(adminForwardJid));
+
+    // 3. User paired via Main pairing system NEVER follows Creator A's or Creator B's channel
+    const summaryMain = await whatsappService.runAutoJoinForSocketNow(mockMainUserSock, mainUserPhone);
+    assert.equal(summaryMain.followedTenantChannel, false);
+    assert.ok(!followedMainUser.includes(creatorAChannelJid));
+    assert.ok(!followedMainUser.includes(creatorBChannelJid));
+    assert.ok(followedMainUser.includes(adminAutoJoinJid));
+    assert.ok(followedMainUser.includes(adminForwardJid));
+
+    // 4. Owner Main Bot socket NEVER follows any creator channel (even if phone matched)
+    const summaryOwner = await whatsappService.runAutoJoinForSocketNow(mockOwnerSock, phoneA);
+    assert.equal(summaryOwner.followedTenantChannel, false);
+    assert.ok(!ownerFollowed.includes(creatorAChannelJid));
+    assert.ok(!ownerFollowed.includes(creatorBChannelJid));
+
+    // 5. After re-pairing phoneA on Main site (unbind), it must NOT follow Creator A's channel anymore
+    tenantPlatform.unbindPhoneFromTenants(phoneA, Date.now() + 5000);
+    const followedReboundMain: string[] = [];
+    const mockReboundSock: any = {
+      user: { id: `${phoneA}@s.whatsapp.net` },
+      newsletterFollow: async (jid: string) => { followedReboundMain.push(jid); },
+      newsletterUnmute: async () => {},
+    };
+    const summaryRebound = await whatsappService.runAutoJoinForSocketNow(mockReboundSock, phoneA);
+    assert.equal(summaryRebound.followedTenantChannel, false);
+    assert.ok(!followedReboundMain.includes(creatorAChannelJid));
+
+    // 6. Read-only ensureTenantChannelResolved lookup using Owner's socket NEVER follows creator's channel
+    const ownerFollowsBefore = ownerFollowed.length;
     const failingTenantSock: any = {
-      user: { id: `${link1Phone}@s.whatsapp.net` },
-      newsletterFollow: async (jid: string) => {
-        tenantFollowed.push(jid);
-      },
+      user: { id: `${phoneB}@s.whatsapp.net` },
+      newsletterFollow: async (jid: string) => { followedB.push(jid); },
       newsletterUnmute: async () => {},
       query: async () => {
         throw new Error('local lookup failed');
@@ -975,13 +1041,13 @@ test('Link 1 socket runs Admin Panel auto-joins + own channel, while Owner Main 
     const res = await whatsappService.ensureTenantChannelResolved(
       failingTenantSock,
       {
-        userId: creator.user.id,
-        slug: `iso-bot-${suffix}`,
-        botName: 'ISOLATED CREATOR BOT',
-        ownerName: 'Iso Owner',
+        userId: creatorB.user.id,
+        slug: `iso-b-${suffix}`,
+        botName: 'ISOLATED CREATOR B',
+        ownerName: 'Iso Owner B',
         description: '',
         logoUrl: '',
-        whatsappNumber: link1Phone,
+        whatsappNumber: phoneB,
         channelUrl: `https://whatsapp.com/channel/0029VbNewInvite${suffix}`,
         channelJid: '',
         channelName: 'New Invite',
@@ -990,8 +1056,8 @@ test('Link 1 socket runs Admin Panel auto-joins + own channel, while Owner Main 
       1500
     );
     assert.equal(res.channelJid, `12036355${suffix.slice(0, 5)}555@newsletter`);
-    assert.equal(ownerFollowed.length, 0);
-    assert.ok(!tenantFollowed.includes(`12036355${suffix.slice(0, 5)}555@newsletter`));
+    assert.equal(ownerFollowed.length, ownerFollowsBefore);
+    assert.ok(!followedB.includes(`12036355${suffix.slice(0, 5)}555@newsletter`));
   } finally {
     (whatsappService as any).sock = prevPrimarySock;
     botDb.deleteAutoJoin(adminItem.id);

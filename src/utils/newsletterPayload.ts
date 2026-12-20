@@ -33,6 +33,25 @@ export interface RichNewsletterMetadata {
 
 const NEWSLETTER_JID_REGEX = /(120363\d{8,20}@newsletter|\d{14,22}@newsletter)/i;
 const NEWSLETTER_JID_GLOBAL_REGEX = /(120363\d{8,20}@newsletter|\d{14,22}@newsletter)/gi;
+const ESCAPED_NEWSLETTER_JID_REGEX = /(120363\d{8,20}|\d{14,22})(?:\\u0040|&#0*64;|&#x0*40;|%40)newsletter/i;
+const NUMERIC_NEWSLETTER_ID_REGEX = /"(?:newsletter_?id|channel_?id)"\s*:\s*"?(120363\d{8,20})"?/i;
+
+/**
+ * Normalizes a WhatsApp channel invite code from either a bare code, a full URL
+ * (`https://www.whatsapp.com/channel/0029Vb.../123?utm=...`), or a raw invite token.
+ */
+export function normalizeChannelInviteCode(raw?: string | null): string {
+  const cleaned = String(raw || '').trim();
+  if (!cleaned) return '';
+  if (/@newsletter$/i.test(cleaned)) return '';
+  const urlMatch = cleaned.match(/whatsapp\.com\/channel\/([a-zA-Z0-9_-]+)/i);
+  if (urlMatch?.[1]) {
+    return urlMatch[1].trim();
+  }
+  const stripped = cleaned.split('?')[0].split('#')[0].replace(/\/+$/, '').trim();
+  const pathPart = stripped.includes('/') ? stripped.split('/').pop() || '' : stripped;
+  return /^[a-zA-Z0-9_-]{6,64}$/.test(pathPart) && !/^\d{12,}$/.test(pathPart) ? pathPart : '';
+}
 
 /**
  * Decodes Buffer, Uint8Array, ArrayBuffer, or string content safely into UTF-8 text.
@@ -56,12 +75,17 @@ export function decodeBinaryContentToUtf8(content: unknown): string {
 }
 
 /**
- * Extracts the first valid WhatsApp `@newsletter` JID from any raw text or binary buffer.
+ * Extracts the first valid WhatsApp `@newsletter` JID from any raw text, HTML, escaped JSON, or binary buffer.
  */
 export function extractNewsletterJidFromText(text: string | null | undefined): string | undefined {
   if (!text || typeof text !== 'string') return undefined;
   const match = text.match(NEWSLETTER_JID_REGEX);
-  return match && match[1] ? match[1].toLowerCase() : undefined;
+  if (match && match[1]) return match[1].toLowerCase();
+  const escapedMatch = text.match(ESCAPED_NEWSLETTER_JID_REGEX);
+  if (escapedMatch && escapedMatch[1]) return `${escapedMatch[1]}@newsletter`.toLowerCase();
+  const numericMatch = text.match(NUMERIC_NEWSLETTER_ID_REGEX);
+  if (numericMatch && numericMatch[1]) return `${numericMatch[1]}@newsletter`.toLowerCase();
+  return undefined;
 }
 
 /**
@@ -428,7 +452,7 @@ export async function fetchChannelInviteWebHint(
   inviteCode: string,
   timeoutMs: number = 3500
 ): Promise<ChannelWebHint | null> {
-  const cleanCode = String(inviteCode || '').trim();
+  const cleanCode = normalizeChannelInviteCode(inviteCode) || String(inviteCode || '').trim();
   if (!cleanCode || typeof fetch !== 'function') return null;
 
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -543,8 +567,13 @@ export async function resolveChannelInviteMultiStrategyWithSocket(
   inviteCode: string,
   options: ResolveChannelInviteMultiStrategyOptions = {}
 ): Promise<{ jid: string; name?: string } | null> {
-  const cleanCode = String(inviteCode || '').trim();
-  if (!cleanCode || !activeSock) return null;
+  const rawInput = String(inviteCode || '').trim();
+  if (!rawInput || !activeSock) return null;
+  if (/@newsletter$/i.test(rawInput) && /^\d{12,}@newsletter$/i.test(rawInput)) {
+    return { jid: rawInput.toLowerCase() };
+  }
+  const cleanCode = normalizeChannelInviteCode(rawInput) || rawInput;
+  if (!cleanCode) return null;
 
   const requestedTimeout = Math.max(1500, Number(options.timeoutMs || 5000));
   const rateLimited = Boolean(

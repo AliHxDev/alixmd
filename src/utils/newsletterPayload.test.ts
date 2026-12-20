@@ -876,6 +876,53 @@ test('resolveChannelInviteMultiStrategyWithSocket races guest MEX query, avoids 
   assert.deepEqual(res2, { jid: '120363419999888777@newsletter', name: 'Ali Gillani' });
 });
 
+test('normalizeChannelInviteCode and extractNewsletterJidFromWebHtml handle dirty URLs, escaped @newsletter JIDs, and numeric newsletter_id JSON', async () => {
+  const {
+    normalizeChannelInviteCode,
+    extractNewsletterJidFromWebHtml,
+    resolveChannelInviteMultiStrategyWithSocket,
+  } = await import('./newsletterPayload');
+
+  assert.equal(
+    normalizeChannelInviteCode('https://www.whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m/42?utm_source=wa'),
+    '0029Vb78kB48kyyJDcRGII1m'
+  );
+  assert.equal(normalizeChannelInviteCode('0029Vb78kB48kyyJDcRGII1m/'), '0029Vb78kB48kyyJDcRGII1m');
+  assert.equal(normalizeChannelInviteCode('120363419999888777@newsletter'), '');
+
+  assert.equal(
+    extractNewsletterJidFromWebHtml('{"jid":"120363419999888777\\u0040newsletter"}'),
+    '120363419999888777@newsletter'
+  );
+  assert.equal(
+    extractNewsletterJidFromWebHtml('<div data-id="120363419999888777&#64;newsletter"></div>'),
+    '120363419999888777@newsletter'
+  );
+  assert.equal(
+    extractNewsletterJidFromWebHtml('{"newsletter_id":"120363419999888777"}'),
+    '120363419999888777@newsletter'
+  );
+
+  // Full URL passed into resolveChannelInviteMultiStrategyWithSocket must be normalized before calling Baileys
+  let seenKey = '';
+  const mockSock: any = {
+    async newsletterMetadata(_type: string, key: string) {
+      seenKey = key;
+      return {
+        id: '120363419999888777@newsletter',
+        thread_metadata: { name: { text: 'Clean Channel' }, invite: '0029Vb78kB48kyyJDcRGII1m' },
+      };
+    },
+  };
+  const resolved = await resolveChannelInviteMultiStrategyWithSocket(
+    mockSock,
+    'https://www.whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m/99?fbclid=abc',
+    { webHintFetcher: async () => null }
+  );
+  assert.equal(seenKey, '0029Vb78kB48kyyJDcRGII1m');
+  assert.deepEqual(resolved, { jid: '120363419999888777@newsletter', name: 'Clean Channel' });
+});
+
 
 
 
