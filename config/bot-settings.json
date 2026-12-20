@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "updatedAt": 1797782404114,
+  "botSettings": {
+    "auto_join_on_connect_enabled": "true",
+    "bot_mode": "public",
+    "bot_name": "ALI-MD BOT",
+    "custom_pairing_code": "AL1XMD24",
+    "custom_pairing_code_enabled": "false",
+    "keep_alive_enabled": "true",
+    "keep_alive_interval_minutes": "4",
+    "menu_forward_channel_enabled": "true",
+    "menu_forward_channel_jid": "",
+    "menu_forward_channel_link": "https://whatsapp.com/channel/0029Vb78kB48kyyJDcRGII1m",
+    "menu_forward_channel_name": "Official WhatsApp Channel",
+    "menu_forward_channel_server_msg_id": "",
+    "menu_image_enabled": "true",
+    "menu_image_url": "/assets/aistudio/file_00000000de588208b20749b6aeb2ed64_7f8debe1.png",
+    "owner_name": "ALI-MD Owner",
+    "prefix": ".",
+    "response_footer": "⚡ Powered by ALI-MD BOT",
+    "welcome_msg_enabled": "true"
+  },
+  "settingTimestamps": {}
+}
