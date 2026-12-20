@@ -97,8 +97,30 @@ import {
   mergeLiveWithFallbackWorkerSessions,
   serializeSocketRpcValue,
 } from './unifiedSessionFabric.ts';
+import {
+  buildPublicMaintenancePayload,
+  evaluateMaintenanceBlock,
+  isMaintenanceSettingKey,
+  mergeMaintenanceUpdate,
+  parseMaintenanceStateFromSettings,
+  serializeMaintenanceStateToSettings,
+} from './maintenanceMode.ts';
 
 export const apiRouter = Router();
+
+const getCurrentMaintenanceState = () => {
+  return parseMaintenanceStateFromSettings(botDb.getSettings());
+};
+
+const hasValidAdminRequestToken = (req: Request): boolean => {
+  try {
+    const token = extractToken(req);
+    if (!token) return false;
+    return Boolean(botDb.getSession(token));
+  } catch {
+    return false;
+  }
+};
 
 apiRouter.use((req, _res, next) => {
   try {
@@ -112,6 +134,32 @@ apiRouter.use((req, _res, next) => {
     }
   } catch {}
   next();
+});
+
+// Backend-enforced Maintenance Mode guard (Full Website & Bot Creator-only modes)
+apiRouter.use((req, res, next) => {
+  const state = getCurrentMaintenanceState();
+  if (!state.websiteEnabled && !state.creatorEnabled) {
+    return next();
+  }
+  const decision = evaluateMaintenanceBlock({
+    method: req.method,
+    path: req.path,
+    hasValidAdminToken: hasValidAdminRequestToken(req),
+    state,
+  });
+  if (!decision.blocked) {
+    return next();
+  }
+  res.setHeader('Retry-After', '300');
+  res.setHeader('Cache-Control', 'no-store');
+  return res.status(decision.statusCode).json({
+    success: false,
+    code: decision.code,
+    error: decision.reason,
+    message: decision.reason,
+    maintenance: buildPublicMaintenancePayload(state),
+  });
 });
 
 const resolvePrimaryPublicUrl = (): string => {
@@ -320,7 +368,8 @@ clusterBalancer.setOnWorkersProbed(async (workers) => {
   }
 
   if (anyBackupUpdated) {
-    whatsappService.scheduleCloudVaultSync(8000, true);
+    // Worker session backups do NOT modify Bot Creator accounts or cluster server lists.
+    whatsappService.scheduleCloudVaultSync(8000, false);
   }
 });
 
@@ -474,6 +523,14 @@ apiRouter.get('/ping', (_req: Request, res: Response) => {
   res.json(buildPublicHealthJson());
 });
 
+apiRouter.get('/maintenance/status', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.json({
+    success: true,
+    data: buildPublicMaintenancePayload(getCurrentMaintenanceState()),
+  });
+});
+
 apiRouter.get('/status', (_req: Request, res: Response) => {
   const status = whatsappService.getStatus();
   // Privacy-safe public operational status: NEVER expose user phone numbers, JIDs, or pairing codes publicly
@@ -490,6 +547,7 @@ apiRouter.get('/status', (_req: Request, res: Response) => {
       activeSessions: whatsappService.getActiveSessionCount(),
       maxSessions: whatsappService.getMaxLocalSessionCapacity(),
       hasSession: status.hasSession,
+      maintenance: buildPublicMaintenancePayload(getCurrentMaintenanceState()),
     },
   });
 });
@@ -1635,11 +1693,11 @@ apiRouter.post('/admin/cluster/backup', requireAdminAuth, async (req: Request, r
 });
 
 // Guard Supabase probe calls so Heroku's 30s router (H12) never drops admin requests with "Failed to fetch"
-async function probeSupabaseWithDeadline(deadlineMs = 26_000) {
+async function probeSupabaseWithDeadline(deadlineMs = 26_000, options?: { force?: boolean }) {
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
-      supabaseVault.testConnection(process.env),
+      supabaseVault.testConnection(process.env, options),
       new Promise<ReturnType<typeof supabaseVault.getStatus> & {
         connected: boolean;
         latencyMs: number;
@@ -1672,10 +1730,11 @@ async function probeSupabaseWithDeadline(deadlineMs = 26_000) {
 }
 
 // Admin Panel Supabase Permanent Storage configuration & health endpoints
-apiRouter.get('/admin/supabase/config', requireAdminAuth, async (_req: Request, res: Response) => {
+apiRouter.get('/admin/supabase/config', requireAdminAuth, async (req: Request, res: Response) => {
   try {
+    const force = req.query.force === '1' || req.query.force === 'true';
     const config = getMaskedRuntimeSupabaseConfig(process.env);
-    const health = await probeSupabaseWithDeadline(26_000);
+    const health = await probeSupabaseWithDeadline(26_000, { force });
     res.json({
       success: true,
       data: {
@@ -1704,7 +1763,7 @@ apiRouter.post('/admin/supabase/config', requireAdminAuth, async (req: Request, 
     }
 
     await supabaseVault.resetForReconfiguration();
-    const health = await probeSupabaseWithDeadline(26_000);
+    const health = await probeSupabaseWithDeadline(26_000, { force: true });
     const config = getMaskedRuntimeSupabaseConfig(process.env);
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     const syncingInBackground = Boolean(health.connected && health.tablesReady);
@@ -1773,7 +1832,7 @@ apiRouter.delete('/admin/supabase/config', requireAdminAuth, async (req: Request
   try {
     clearRuntimeSupabaseConfig();
     await supabaseVault.resetForReconfiguration();
-    const health = await probeSupabaseWithDeadline(26_000);
+    const health = await probeSupabaseWithDeadline(26_000, { force: true });
     const config = getMaskedRuntimeSupabaseConfig(process.env);
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('SUPABASE_CONFIG_CLEARED', 'Removed custom Admin Panel Supabase configuration', ip);
@@ -1800,9 +1859,10 @@ apiRouter.get('/admin/supabase/schema.sql', requireAdminAuth, (_req: Request, re
 });
 
 // Supabase Permanent Storage live diagnostic probe for Admin Console
-apiRouter.get('/admin/cluster/supabase-status', requireAdminAuth, async (_req: Request, res: Response) => {
+apiRouter.get('/admin/cluster/supabase-status', requireAdminAuth, async (req: Request, res: Response) => {
   try {
-    const health = await probeSupabaseWithDeadline(26_000);
+    const force = req.query.force === '1' || req.query.force === 'true';
+    const health = await probeSupabaseWithDeadline(26_000, { force });
     res.json({
       success: true,
       data: {
@@ -1828,8 +1888,8 @@ apiRouter.post('/admin/cluster/supabase-sync', requireAdminAuth, async (req: Req
     const syncedSessions = await whatsappService.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
     await whatsappService.flushSupabaseBotStateNow().catch(() => false);
     const synced = await whatsappService.flushSupabaseSyncNow({ syncAccounts: true, syncServers: true });
-    await supabaseVault.refreshIncrementalSessionCount(process.env).catch(() => {});
-    const health = await supabaseVault.testConnection(process.env);
+    await supabaseVault.refreshIncrementalSessionCount(process.env, { force: true }).catch(() => {});
+    const health = await supabaseVault.testConnection(process.env, { force: true });
     const cluster = await buildAdminClusterSnapshot(false);
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit(
@@ -4854,6 +4914,55 @@ apiRouter.get('/admin/settings', requireAdminAuth, async (_req: Request, res: Re
   res.json({ success: true, data: settings });
 });
 
+// Maintenance Mode Management (Admin-only, persisted in SQLite + synced via bot_settings vault)
+apiRouter.get('/admin/maintenance', requireAdminAuth, async (_req: Request, res: Response) => {
+  await whatsappService.waitForFastStateBootstrap(4000);
+  const state = getCurrentMaintenanceState();
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  return res.json({
+    success: true,
+    data: buildPublicMaintenancePayload(state),
+  });
+});
+
+const handleAdminUpdateMaintenance = async (req: Request, res: Response) => {
+  await whatsappService.waitForFastStateBootstrap(4000);
+  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const current = getCurrentMaintenanceState();
+  const nextState = mergeMaintenanceUpdate(current, {
+    websiteEnabled: body.websiteEnabled,
+    creatorEnabled: body.creatorEnabled,
+    message: body.message,
+    eta: body.eta,
+  });
+
+  const serialized = serializeMaintenanceStateToSettings(nextState);
+  for (const [k, v] of Object.entries(serialized)) {
+    botDb.updateSetting(k, v);
+  }
+
+  try {
+    await whatsappService.syncAdminStateToCloudVault(4000);
+    scheduleClusterPushSync();
+  } catch {}
+
+  botDb.logAudit(
+    'UPDATE_MAINTENANCE_MODE',
+    `website=${nextState.websiteEnabled ? 'ON' : 'OFF'}, creator=${nextState.creatorEnabled ? 'ON' : 'OFF'}, eta="${nextState.eta || ''}"`,
+    ip
+  );
+
+  return res.json({
+    success: true,
+    message: 'Maintenance mode settings saved and applied.',
+    data: buildPublicMaintenancePayload(nextState),
+  });
+};
+
+apiRouter.post('/admin/maintenance', requireAdminAuth, handleAdminUpdateMaintenance);
+apiRouter.put('/admin/maintenance', requireAdminAuth, handleAdminUpdateMaintenance);
+
 // Update bot settings (supports single key-value or batch dictionary)
 apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Response) => {
   await whatsappService.waitForFastStateBootstrap(4000);
@@ -4935,6 +5044,7 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
         if (
           k.startsWith('session_prefs_') ||
           k.startsWith('bot_mode_session_') ||
+          isMaintenanceSettingKey(k) ||
           k === 'group_time_schedules_v1' ||
           k === 'group_moderation_store_json' ||
           k === 'bot_settings_timestamps_v1' ||
@@ -5001,6 +5111,12 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
   let finalValue = String(value);
   if (key === 'github_commands_token_configured') {
     return res.status(400).json({ success: false, error: 'Read-only setting key.' });
+  }
+  if (isMaintenanceSettingKey(key)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Use /api/admin/maintenance to update maintenance mode settings safely.',
+    });
   }
   if (key === 'github_commands_token') {
     finalValue = finalValue.trim().replace(/^Bearer\s+/i, '');
@@ -5852,15 +5968,12 @@ apiRouter.use(
   '/tenants',
   createTenantRouter({
     waitForBootstrap: (timeoutMs?: number) => whatsappService.waitForCloudVaultBootstrap(timeoutMs),
-    syncClusterState: (options?: { skipFullCloudVault?: boolean }) => {
+    syncClusterState: (_options?: { skipFullCloudVault?: boolean }) => {
       try {
         flushTenantSnapshotToDbNow();
         invalidateMenuImageCache();
-        whatsappService.scheduleSupabaseSync(800, { syncAccounts: true, syncServers: false });
-        whatsappService.scheduleSettingsVaultSync(1200);
-        if (!options?.skipFullCloudVault) {
-          whatsappService.scheduleCloudVaultSync(5000, true);
-        }
+        // Tenant account mutations ONLY need accounts sync (not bot_settings, commands, auto_joins, or cluster servers).
+        whatsappService.scheduleSupabaseSync(1500, { syncAccounts: true, syncServers: false });
         scheduleClusterPushSync();
       } catch {}
     },

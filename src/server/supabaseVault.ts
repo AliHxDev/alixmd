@@ -1402,6 +1402,145 @@ export function mergeClusterServerStates(
   };
 }
 
+export interface SupabaseIoMetrics {
+  dbReads: number;
+  dbWrites: number;
+  skippedReads: number;
+  skippedWrites: number;
+  creatorRowWrites: number;
+  creatorRowSkips: number;
+}
+
+/**
+ * Streams a canonical JSON representation directly into a SHA-256 Hash object
+ * with sorted object keys so key-order differences never cause false cache misses,
+ * and without allocating a second multi-MB serialized string in memory.
+ */
+export function updateSha256Canonical(
+  hash: crypto.Hash,
+  value: unknown,
+  ignoreTopLevelKeys?: ReadonlySet<string>,
+  depth = 0
+): void {
+  if (value === null || value === undefined) {
+    hash.update('null');
+    return;
+  }
+  const t = typeof value;
+  if (t === 'string' || t === 'number' || t === 'boolean') {
+    hash.update(JSON.stringify(value));
+    return;
+  }
+  if (Array.isArray(value)) {
+    hash.update('[');
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) hash.update(',');
+      updateSha256Canonical(hash, value[i], undefined, depth + 1);
+    }
+    hash.update(']');
+    return;
+  }
+  if (t === 'object') {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj)
+      .filter((k) => {
+        if (obj[k] === undefined) return false;
+        if (depth === 0 && ignoreTopLevelKeys?.has(k)) return false;
+        return true;
+      })
+      .sort();
+    hash.update('{');
+    for (let i = 0; i < keys.length; i++) {
+      if (i > 0) hash.update(',');
+      const k = keys[i];
+      hash.update(JSON.stringify(k));
+      hash.update(':');
+      updateSha256Canonical(hash, obj[k], undefined, depth + 1);
+    }
+    hash.update('}');
+    return;
+  }
+  hash.update('null');
+}
+
+export function computeSessionContentHash(
+  files: Record<string, string>,
+  role: 'primary' | 'secondary',
+  userJid: string
+): string {
+  const hash = crypto.createHash('sha256');
+  const keys = Object.keys(files).sort();
+  for (const k of keys) {
+    const val = files[k];
+    if (typeof val !== 'string') continue;
+    hash.update(k, 'utf8');
+    hash.update('\0', 'utf8');
+    hash.update(val, 'utf8');
+    hash.update('\0', 'utf8');
+  }
+  hash.update(`:${role}:${userJid}`, 'utf8');
+  return hash.digest('hex');
+}
+
+const BOT_STATE_IGNORED_TOP_KEYS = new Set<string>(['updatedAt']);
+
+export function computeBotStateContentHash(payloadObj: Record<string, unknown>): string {
+  const hash = crypto.createHash('sha256');
+  updateSha256Canonical(hash, payloadObj, BOT_STATE_IGNORED_TOP_KEYS, 0);
+  return hash.digest('hex');
+}
+
+export function computeClusterServersHash(state: SupabaseClusterServersState): string {
+  const normalizedUrls = normalizeServerUrlsList(state.workerUrls || []).sort((a, b) =>
+    a.toLowerCase().localeCompare(b.toLowerCase())
+  );
+  const hash = crypto.createHash('sha256');
+  updateSha256Canonical(hash, {
+    workerUrls: normalizedUrls,
+    strategy: state.strategy === 'fill_local_first' ? 'fill_local_first' : 'least_loaded',
+    primaryUrl: String(state.primaryUrl || '').trim().replace(/\/+$/, ''),
+    explicitEmpty: Boolean(state.explicitEmpty),
+  });
+  return hash.digest('hex');
+}
+
+const ACCOUNTS_SNAPSHOT_IGNORED_TOP_KEYS = new Set<string>(['updatedAt']);
+
+export function computeAccountsSnapshotStableHash(snapshotJson: string): string {
+  const hash = crypto.createHash('sha256');
+  if (!snapshotJson || typeof snapshotJson !== 'string') {
+    return hash.update('', 'utf8').digest('hex');
+  }
+  try {
+    const parsed = JSON.parse(snapshotJson);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      updateSha256Canonical(hash, parsed, ACCOUNTS_SNAPSHOT_IGNORED_TOP_KEYS, 0);
+      return hash.digest('hex');
+    }
+  } catch {
+    // Fall back to raw string hash if unparseable
+  }
+  return hash.update(snapshotJson, 'utf8').digest('hex');
+}
+
+export function computeCreatorRowHash(row: NormalizedBotCreatorRow): string {
+  const hash = crypto.createHash('sha256');
+  updateSha256Canonical(hash, {
+    scope: row.scope,
+    username: row.username,
+    email: row.email,
+    bot_name: row.bot_name,
+    custom_slug: row.custom_slug,
+    whatsapp_number: row.whatsapp_number,
+    paired_phones_json: row.paired_phones_json,
+    plan_tier: row.plan_tier,
+    connection_status: row.connection_status,
+    routed_node: row.routed_node,
+    created_at: row.created_at,
+  });
+  return hash.digest('hex');
+}
+
 export class SupabaseHybridVault {
   private pool: Pool | null = null;
   private poolUrl: string | null = null;
@@ -1416,6 +1555,19 @@ export class SupabaseHybridVault {
   private lastKnownAccountCount = 0;
   private lastKnownServerCount = 0;
   private lastAccountsSnapshotHash: string | null = null;
+  private lastServersStateHash: string | null = null;
+  private lastCreatorRowHashes = new Map<string, string>();
+  private lastHealthProbeCache: { key: string; result: SupabaseHealthProbeResult; at: number } | null = null;
+  private healthProbeInFlight: { key: string; promise: Promise<SupabaseHealthProbeResult> } | null = null;
+  private lastSessionCountRefreshedAt = 0;
+  private ioMetrics: SupabaseIoMetrics = {
+    dbReads: 0,
+    dbWrites: 0,
+    skippedReads: 0,
+    skippedWrites: 0,
+    creatorRowWrites: 0,
+    creatorRowSkips: 0,
+  };
   private incrementalStoreReady = false;
   private incrementalFallbackActive = false;
   private useFallbackForSessions = false;
@@ -1432,6 +1584,21 @@ export class SupabaseHybridVault {
   private lastSessionsPullFailed = false;
   private lastStatePullFailed = false;
   private pgDisabledUntil = 0;
+
+  public getIoMetrics(): SupabaseIoMetrics {
+    return { ...this.ioMetrics };
+  }
+
+  public resetIoMetrics(): void {
+    this.ioMetrics = {
+      dbReads: 0,
+      dbWrites: 0,
+      skippedReads: 0,
+      skippedWrites: 0,
+      creatorRowWrites: 0,
+      creatorRowSkips: 0,
+    };
+  }
 
   private shouldUsePostgres(cfg: SupabaseVaultConfig): boolean {
     return Boolean(cfg.dbUrl) && Date.now() >= this.pgDisabledUntil;
@@ -1697,6 +1864,7 @@ export class SupabaseHybridVault {
       try {
         const pool = this.getOrCreatePool(cfg.dbUrl!);
         await this.ensurePostgresSchema(pool);
+        this.ioMetrics.dbReads++;
         const res = await pool.query<{
           snapshot_json: string;
           user_count: number;
@@ -1715,10 +1883,7 @@ export class SupabaseHybridVault {
         }
         const cnt = countTenantUsersInSnapshot(row.snapshot_json);
         this.lastKnownAccountCount = cnt;
-        this.lastAccountsSnapshotHash = crypto
-          .createHash('sha256')
-          .update(row.snapshot_json, 'utf8')
-          .digest('hex');
+        this.lastAccountsSnapshotHash = computeAccountsSnapshotStableHash(row.snapshot_json);
         return {
           ok: true,
           snapshotJson: row.snapshot_json,
@@ -1734,6 +1899,7 @@ export class SupabaseHybridVault {
 
     if (cfg.restUrl && cfg.serviceRoleKey) {
       try {
+        this.ioMetrics.dbReads++;
         const res = await this.restRequest<Array<{
           snapshot_json?: string;
           user_count?: number;
@@ -1754,10 +1920,7 @@ export class SupabaseHybridVault {
           }
           const cnt = countTenantUsersInSnapshot(row.snapshot_json);
           this.lastKnownAccountCount = cnt;
-          this.lastAccountsSnapshotHash = crypto
-            .createHash('sha256')
-            .update(row.snapshot_json, 'utf8')
-            .digest('hex');
+          this.lastAccountsSnapshotHash = computeAccountsSnapshotStableHash(row.snapshot_json);
           return {
             ok: true,
             snapshotJson: row.snapshot_json,
@@ -1798,16 +1961,17 @@ export class SupabaseHybridVault {
     }
 
     return await this.enqueueWrite(async () => {
-      // Fast-path RAM guard: if local snapshot is byte-for-byte identical to the last
-      // confirmed pulled/pushed snapshot and no deletion was requested, skip pulling
-      // and re-uploading a 78MB JSON payload over HTTP/Postgres.
-      const localHash = crypto.createHash('sha256').update(localSnapshotJson, 'utf8').digest('hex');
+      // Fast-path RAM guard: compare canonical content hash (ignoring ephemeral top-level updatedAt)
+      // so unchanged snapshots skip pulling and re-uploading multi-MB TOASTed JSON rows.
+      const localHash = computeAccountsSnapshotStableHash(localSnapshotJson);
       if (
         !options?.allowDeletion &&
         !this.lastAccountsPullFailed &&
         this.lastAccountsSnapshotHash &&
         this.lastAccountsSnapshotHash === localHash
       ) {
+        this.ioMetrics.skippedReads++;
+        this.ioMetrics.skippedWrites++;
         const userCount =
           this.lastKnownAccountCount > 0
             ? this.lastKnownAccountCount
@@ -1827,7 +1991,8 @@ export class SupabaseHybridVault {
         };
       }
 
-      const identicalToRemote = Boolean(pulled.snapshotJson && pulled.snapshotJson === localSnapshotJson);
+      const remoteHash = pulled.snapshotJson ? this.lastAccountsSnapshotHash : null;
+      const identicalToRemote = Boolean(remoteHash && remoteHash === localHash);
       const mergedJson = identicalToRemote
         ? localSnapshotJson
         : pulled.snapshotJson
@@ -1844,15 +2009,46 @@ export class SupabaseHybridVault {
         return { ok: false, mergedSnapshotJson: mergedJson, userCount: pulledUserCount };
       }
 
-      const mergedHash = crypto.createHash('sha256').update(mergedJson, 'utf8').digest('hex');
-      if (identicalToRemote && this.lastAccountsPushAt && this.lastAccountsSnapshotHash === mergedHash) {
+      const mergedHash = identicalToRemote ? localHash : computeAccountsSnapshotStableHash(mergedJson);
+      if (remoteHash && mergedHash === remoteHash && !options?.allowDeletion) {
+        this.ioMetrics.skippedWrites++;
+        this.lastAccountsSnapshotHash = mergedHash;
         this.lastKnownAccountCount = userCount;
         return { ok: true, mergedSnapshotJson: mergedJson, userCount };
       }
 
       const now = Date.now();
       const writerNode = String(options?.writerNode || env.HEROKU_APP_NAME || 'primary').slice(0, 120);
-      const rows = buildNormalizedCreatorRowsFromSnapshot(mergedJson, cfg.scope);
+      const allRows = buildNormalizedCreatorRowsFromSnapshot(mergedJson, cfg.scope);
+      const nextRowHashMap = new Map<string, string>();
+      const changedRows: NormalizedBotCreatorRow[] = [];
+      let skippedRowCount = 0;
+      for (const r of allRows) {
+        const rKey = `${cfg.scope}:${r.id}`;
+        const rHash = computeCreatorRowHash(r);
+        nextRowHashMap.set(rKey, rHash);
+        if (this.lastCreatorRowHashes.get(rKey) === rHash) {
+          skippedRowCount++;
+        } else {
+          changedRows.push(r);
+        }
+      }
+
+      const recordConfirmedRowHashes = () => {
+        if (options?.allowDeletion) {
+          const scopePrefix = `${cfg.scope}:`;
+          for (const existingKey of Array.from(this.lastCreatorRowHashes.keys())) {
+            if (existingKey.startsWith(scopePrefix) && !nextRowHashMap.has(existingKey)) {
+              this.lastCreatorRowHashes.delete(existingKey);
+            }
+          }
+        }
+        for (const [k, v] of nextRowHashMap.entries()) {
+          this.lastCreatorRowHashes.set(k, v);
+        }
+        this.ioMetrics.creatorRowSkips += skippedRowCount;
+        this.ioMetrics.creatorRowWrites += changedRows.length;
+      };
 
       let lastErr: unknown = null;
 
@@ -1873,26 +2069,21 @@ export class SupabaseHybridVault {
                  writer_node = EXCLUDED.writer_node`,
               [cfg.scope, mergedJson, userCount, now, writerNode]
             );
+            this.ioMetrics.dbWrites++;
 
-            for (const r of rows) {
-              await client.query(
-                `INSERT INTO alix_bot_creator_users (
-                  id, scope, username, email, bot_name, custom_slug, whatsapp_number,
-                  paired_phones_json, plan_tier, connection_status, routed_node, created_at, updated_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-                ON CONFLICT (id) DO UPDATE SET
-                  scope = EXCLUDED.scope,
-                  username = EXCLUDED.username,
-                  email = EXCLUDED.email,
-                  bot_name = EXCLUDED.bot_name,
-                  custom_slug = EXCLUDED.custom_slug,
-                  whatsapp_number = EXCLUDED.whatsapp_number,
-                  paired_phones_json = EXCLUDED.paired_phones_json,
-                  plan_tier = EXCLUDED.plan_tier,
-                  connection_status = EXCLUDED.connection_status,
-                  routed_node = EXCLUDED.routed_node,
-                  updated_at = EXCLUDED.updated_at`,
-                [
+            // Batch multi-row upsert ONLY for changed Bot Creator rows (eliminates N round-trips & unchanged row WAL!)
+            const ROW_CHUNK = 50;
+            for (let i = 0; i < changedRows.length; i += ROW_CHUNK) {
+              const slice = changedRows.slice(i, i + ROW_CHUNK);
+              const placeholders: string[] = [];
+              const values: any[] = [];
+              for (let j = 0; j < slice.length; j++) {
+                const r = slice[j];
+                const b = j * 13;
+                placeholders.push(
+                  `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11},$${b + 12},$${b + 13})`
+                );
+                values.push(
                   r.id,
                   r.scope,
                   r.username,
@@ -1905,13 +2096,33 @@ export class SupabaseHybridVault {
                   r.connection_status,
                   r.routed_node,
                   r.created_at,
-                  r.updated_at,
-                ]
+                  r.updated_at
+                );
+              }
+              await client.query(
+                `INSERT INTO alix_bot_creator_users (
+                  id, scope, username, email, bot_name, custom_slug, whatsapp_number,
+                  paired_phones_json, plan_tier, connection_status, routed_node, created_at, updated_at
+                ) VALUES ${placeholders.join(',')}
+                ON CONFLICT (id) DO UPDATE SET
+                  scope = EXCLUDED.scope,
+                  username = EXCLUDED.username,
+                  email = EXCLUDED.email,
+                  bot_name = EXCLUDED.bot_name,
+                  custom_slug = EXCLUDED.custom_slug,
+                  whatsapp_number = EXCLUDED.whatsapp_number,
+                  paired_phones_json = EXCLUDED.paired_phones_json,
+                  plan_tier = EXCLUDED.plan_tier,
+                  connection_status = EXCLUDED.connection_status,
+                  routed_node = EXCLUDED.routed_node,
+                  updated_at = EXCLUDED.updated_at`,
+                values
               );
+              this.ioMetrics.dbWrites++;
             }
 
             if (options?.allowDeletion) {
-              const activeIds = rows.map((r) => r.id);
+              const activeIds = allRows.map((r) => r.id);
               if (activeIds.length === 0) {
                 await client.query('DELETE FROM alix_bot_creator_users WHERE scope = $1', [cfg.scope]);
               } else {
@@ -1920,6 +2131,7 @@ export class SupabaseHybridVault {
                   [cfg.scope, activeIds]
                 );
               }
+              this.ioMetrics.dbWrites++;
             }
 
             await client.query('COMMIT');
@@ -1930,6 +2142,7 @@ export class SupabaseHybridVault {
             client.release();
           }
 
+          recordConfirmedRowHashes();
           this.lastAccountsPushAt = now;
           this.lastAccountsSnapshotHash = mergedHash;
           this.lastKnownAccountCount = userCount;
@@ -1945,6 +2158,7 @@ export class SupabaseHybridVault {
 
       if (cfg.restUrl && cfg.serviceRoleKey) {
         try {
+          this.ioMetrics.dbWrites++;
           const vaultRes = await this.restRequest(cfg, 'alix_bot_accounts_vault?on_conflict=scope', {
             method: 'POST',
             headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
@@ -1959,13 +2173,15 @@ export class SupabaseHybridVault {
             ]),
           });
           if (vaultRes.ok) {
-            if (rows.length > 0) {
+            if (changedRows.length > 0) {
+              this.ioMetrics.dbWrites++;
               await this.restRequest(cfg, 'alix_bot_creator_users?on_conflict=id', {
                 method: 'POST',
                 headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-                body: JSON.stringify(rows),
+                body: JSON.stringify(changedRows),
               }).catch(() => {});
             }
+            recordConfirmedRowHashes();
             this.lastAccountsPushAt = now;
             this.lastAccountsSnapshotHash = mergedHash;
             this.lastKnownAccountCount = userCount;
@@ -2003,6 +2219,7 @@ export class SupabaseHybridVault {
       try {
         const pool = this.getOrCreatePool(cfg.dbUrl!);
         await this.ensurePostgresSchema(pool);
+        this.ioMetrics.dbReads++;
         const res = await pool.query<{
           worker_urls_json: string;
           strategy: string;
@@ -2027,16 +2244,15 @@ export class SupabaseHybridVault {
           if (Array.isArray(arr)) parsedUrls = normalizeServerUrlsList(arr);
         } catch {}
         this.lastKnownServerCount = parsedUrls.length;
-        return {
-          ok: true,
-          state: {
-            workerUrls: parsedUrls,
-            strategy: row.strategy === 'fill_local_first' ? 'fill_local_first' : 'least_loaded',
-            primaryUrl: String(row.primary_url || ''),
-            explicitEmpty: Boolean(row.explicit_empty),
-            updatedAt: Number(row.updated_at || 0),
-          },
+        const state: SupabaseClusterServersState = {
+          workerUrls: parsedUrls,
+          strategy: row.strategy === 'fill_local_first' ? 'fill_local_first' : 'least_loaded',
+          primaryUrl: String(row.primary_url || ''),
+          explicitEmpty: Boolean(row.explicit_empty),
+          updatedAt: Number(row.updated_at || 0),
         };
+        this.lastServersStateHash = computeClusterServersHash(state);
+        return { ok: true, state };
       } catch (err) {
         lastErr = err;
         this.notePostgresFailure(err, Boolean(cfg.restUrl && cfg.serviceRoleKey));
@@ -2046,6 +2262,7 @@ export class SupabaseHybridVault {
 
     if (cfg.restUrl && cfg.serviceRoleKey) {
       try {
+        this.ioMetrics.dbReads++;
         const res = await this.restRequest<Array<{
           worker_urls_json?: string;
           strategy?: string;
@@ -2072,16 +2289,15 @@ export class SupabaseHybridVault {
             if (Array.isArray(arr)) parsedUrls = normalizeServerUrlsList(arr);
           } catch {}
           this.lastKnownServerCount = parsedUrls.length;
-          return {
-            ok: true,
-            state: {
-              workerUrls: parsedUrls,
-              strategy: row.strategy === 'fill_local_first' ? 'fill_local_first' : 'least_loaded',
-              primaryUrl: String(row.primary_url || ''),
-              explicitEmpty: Boolean(row.explicit_empty),
-              updatedAt: Number(row.updated_at || 0),
-            },
+          const state: SupabaseClusterServersState = {
+            workerUrls: parsedUrls,
+            strategy: row.strategy === 'fill_local_first' ? 'fill_local_first' : 'least_loaded',
+            primaryUrl: String(row.primary_url || ''),
+            explicitEmpty: Boolean(row.explicit_empty),
+            updatedAt: Number(row.updated_at || 0),
           };
+          this.lastServersStateHash = computeClusterServersHash(state);
+          return { ok: true, state };
         }
         if (res.missingTable) {
           this.needsSqlSetup = true;
@@ -2112,6 +2328,23 @@ export class SupabaseHybridVault {
     }
 
     return await this.enqueueWrite(async () => {
+      const removedList = options?.explicitlyRemovedUrls ? Array.from(options.explicitlyRemovedUrls) : [];
+      const localHash = computeClusterServersHash(localState);
+
+      // Fast-path RAM guard: if cluster server state is canonically identical to the last
+      // confirmed pulled/pushed state and no deletion/empty-overwrite was requested, skip BOTH read and write!
+      if (
+        !options?.allowEmptyOverwrite &&
+        removedList.length === 0 &&
+        !this.lastClusterPullFailed &&
+        this.lastServersStateHash &&
+        this.lastServersStateHash === localHash
+      ) {
+        this.ioMetrics.skippedReads++;
+        this.ioMetrics.skippedWrites++;
+        return { ok: true, mergedState: localState };
+      }
+
       // CRITICAL ANTI-WIPE GUARD: If pre-write read verification fails (!pulled.ok), ALWAYS abort
       // so a restarted dyno with 1 local server can NEVER overwrite all 9+ saved Heroku worker servers!
       const pulled = await this.pullClusterServers(env);
@@ -2121,8 +2354,17 @@ export class SupabaseHybridVault {
 
       const merged = mergeClusterServerStates(localState, pulled.state, {
         allowEmptyOverwrite: options?.allowEmptyOverwrite,
-        explicitlyRemovedUrls: options?.explicitlyRemovedUrls,
+        explicitlyRemovedUrls: removedList,
       });
+
+      const mergedHash = computeClusterServersHash(merged);
+      const remoteHash = pulled.state ? computeClusterServersHash(pulled.state) : null;
+      if (remoteHash !== null && mergedHash === remoteHash) {
+        this.ioMetrics.skippedWrites++;
+        this.lastServersStateHash = mergedHash;
+        this.lastKnownServerCount = merged.workerUrls.length;
+        return { ok: true, mergedState: merged };
+      }
 
       const urlsJson = JSON.stringify(merged.workerUrls);
       const now = Date.now();
@@ -2132,6 +2374,7 @@ export class SupabaseHybridVault {
         try {
           const pool = this.getOrCreatePool(cfg.dbUrl!);
           await this.ensurePostgresSchema(pool);
+          this.ioMetrics.dbWrites++;
           await pool.query(
             `INSERT INTO alix_cluster_servers (scope, worker_urls_json, strategy, primary_url, explicit_empty, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6)
@@ -2151,6 +2394,7 @@ export class SupabaseHybridVault {
             ]
           );
           this.lastServersPushAt = now;
+          this.lastServersStateHash = mergedHash;
           this.lastKnownServerCount = merged.workerUrls.length;
           this.lastError = null;
           this.needsSqlSetup = false;
@@ -2164,6 +2408,7 @@ export class SupabaseHybridVault {
 
       if (cfg.restUrl && cfg.serviceRoleKey) {
         try {
+          this.ioMetrics.dbWrites++;
           const res = await this.restRequest(cfg, 'alix_cluster_servers?on_conflict=scope', {
             method: 'POST',
             headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
@@ -2180,6 +2425,7 @@ export class SupabaseHybridVault {
           });
           if (res.ok) {
             this.lastServersPushAt = now;
+            this.lastServersStateHash = mergedHash;
             this.lastKnownServerCount = merged.workerUrls.length;
             this.lastError = null;
             this.needsSqlSetup = false;
@@ -2199,7 +2445,10 @@ export class SupabaseHybridVault {
     });
   }
 
-  public async testConnection(env: NodeJS.ProcessEnv = process.env): Promise<SupabaseHealthProbeResult> {
+  public async testConnection(
+    env: NodeJS.ProcessEnv = process.env,
+    options?: { force?: boolean; cacheTtlMs?: number }
+  ): Promise<SupabaseHealthProbeResult> {
     const cfg = getSupabaseVaultConfig(env);
     if (!cfg.configured) {
       return {
@@ -2213,6 +2462,26 @@ export class SupabaseHybridVault {
       };
     }
 
+    const keyTag = cfg.serviceRoleKey
+      ? crypto.createHash('sha256').update(cfg.serviceRoleKey, 'utf8').digest('hex').slice(0, 12)
+      : '';
+    const probeKey = `${cfg.scope}|${cfg.mode}|${cfg.restUrl || ''}|${cfg.dbUrl ? 'pg' : ''}|${keyTag}`;
+    const force = Boolean(options?.force);
+
+    if (!force && this.lastHealthProbeCache && this.lastHealthProbeCache.key === probeKey) {
+      const ttl =
+        options?.cacheTtlMs ?? (this.lastHealthProbeCache.result.connected ? 20_000 : 8_000);
+      if (Date.now() - this.lastHealthProbeCache.at < ttl) {
+        this.ioMetrics.skippedReads++;
+        return { ...this.lastHealthProbeCache.result };
+      }
+    }
+
+    if (!force && this.healthProbeInFlight && this.healthProbeInFlight.key === probeKey) {
+      return await this.healthProbeInFlight.promise;
+    }
+
+    const runProbe = async (): Promise<SupabaseHealthProbeResult> => {
     const startedAt = Date.now();
     let connected = false;
     let missingTable = false;
@@ -2221,6 +2490,7 @@ export class SupabaseHybridVault {
 
     if (this.shouldUsePostgres(cfg)) {
       try {
+        this.ioMetrics.dbReads += 2;
         const pool = this.getOrCreatePool(cfg.dbUrl!);
         await this.ensurePostgresSchema(pool);
         const [accRes, srvRes] = await Promise.all([
@@ -2256,6 +2526,7 @@ export class SupabaseHybridVault {
     }
 
     if (!connected && hasRest) {
+      this.ioMetrics.dbReads += 2;
       const probeOpts = { timeoutMs: 4_500, fallbackTimeoutMs: 7_500 };
       const [accSettled, srvSettled] = await Promise.allSettled([
         this.restRequest<Array<{ user_count?: number }>>(
@@ -2316,10 +2587,41 @@ export class SupabaseHybridVault {
         const authRes = accAuthFailed ? accRes : srvRes;
         probeErr = new Error(authRes?.errorText || `Supabase REST HTTP ${authRes?.status}`);
       } else if (missingTable) {
-        this.needsSqlSetup = true;
-        probeErr = new Error(
-          accRes?.errorText || srvRes?.errorText || 'Supabase tables missing — run supabase_schema.sql.'
-        );
+        // Sessions-only NEW Supabase project compatibility:
+        // If alix_bot_accounts_vault and alix_cluster_servers were intentionally omitted
+        // (NEW_SUPABASE_SETUP.sql), verify alix_wa_sessions directly before flagging setup needed.
+        let sessionsReady = false;
+        try {
+          this.ioMetrics.dbReads += 1;
+          const sessRes = await this.restRequest<Array<{ phone?: string }>>(
+            cfg,
+            `alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&select=phone&limit=1`,
+            { method: 'GET' },
+            probeOpts
+          );
+          if (sessRes.ok) {
+            sessionsReady = true;
+          } else if (sessRes.status === 401 || sessRes.status === 403) {
+            probeErr = new Error(sessRes.errorText || `Supabase REST HTTP ${sessRes.status}`);
+          }
+        } catch {
+          sessionsReady = false;
+        }
+
+        if (sessionsReady) {
+          this.incrementalStoreReady = true;
+          this.useFallbackForSessions = false;
+          this.lastAccountsPullFailed = true;
+          this.lastClusterPullFailed = true;
+          this.needsSqlSetup = false;
+          this.lastError = null;
+          connected = true;
+        } else if (!probeErr) {
+          this.needsSqlSetup = true;
+          probeErr = new Error(
+            accRes?.errorText || srvRes?.errorText || 'Supabase tables missing — run NEW_SUPABASE_SETUP.sql or supabase_schema.sql.'
+          );
+        }
       } else {
         const firstErr = accErr || srvErr || (accRes ? new Error(accRes.errorText) : new Error(srvRes?.errorText || 'Supabase probe failed'));
         // If table probes timed out, run a fast 4s IPv4 gateway check (no Postgres table scan)
@@ -2418,7 +2720,7 @@ export class SupabaseHybridVault {
 
     const latencyMs = Date.now() - startedAt;
 
-    return {
+    const result: SupabaseHealthProbeResult = {
       ...this.getStatus(env),
       connected,
       latencyMs,
@@ -2427,6 +2729,17 @@ export class SupabaseHybridVault {
       tablesReady: connected && !this.needsSqlSetup,
       setupSql: SUPABASE_SETUP_SQL,
     };
+    this.lastHealthProbeCache = { key: probeKey, result, at: Date.now() };
+    return result;
+    };
+
+    const p = runProbe().finally(() => {
+      if (this.healthProbeInFlight?.promise === p) {
+        this.healthProbeInFlight = null;
+      }
+    });
+    this.healthProbeInFlight = { key: probeKey, promise: p };
+    return await p;
   }
 
   /**
@@ -2449,20 +2762,39 @@ export class SupabaseHybridVault {
     this.lastStatePullFailed = false;
     this.lastError = null;
     this.lastAccountsSnapshotHash = null;
+    this.lastServersStateHash = null;
+    this.lastHealthProbeCache = null;
+    this.healthProbeInFlight = null;
+    this.lastSessionCountRefreshedAt = 0;
+    this.lastCreatorRowHashes.clear();
     this.lastSessionHashes.clear();
     this.lastStateHashes.clear();
     this.knownSessionKeysByNode.clear();
     this.incrementalSessionCount = 0;
   }
 
-  public async refreshIncrementalSessionCount(env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  public async refreshIncrementalSessionCount(
+    env: NodeJS.ProcessEnv = process.env,
+    options?: { force?: boolean; cacheTtlMs?: number }
+  ): Promise<number> {
     const cfg = getSupabaseVaultConfig(env);
     if (!cfg.configured) return 0;
+
+    const ttlMs = options?.cacheTtlMs ?? 60_000;
+    if (
+      !options?.force &&
+      this.lastSessionCountRefreshedAt > 0 &&
+      Date.now() - this.lastSessionCountRefreshedAt < ttlMs
+    ) {
+      this.ioMetrics.skippedReads++;
+      return this.incrementalSessionCount;
+    }
 
     if (this.shouldUsePostgres(cfg)) {
       try {
         const pool = this.getOrCreatePool(cfg.dbUrl!);
         await this.ensurePostgresSchema(pool);
+        this.ioMetrics.dbReads++;
         const res = await pool.query<{ cnt: string | number }>(
           'SELECT COUNT(*)::int AS cnt FROM alix_wa_sessions WHERE scope = $1',
           [cfg.scope]
@@ -2471,6 +2803,7 @@ export class SupabaseHybridVault {
         if (cnt > this.incrementalSessionCount) {
           this.incrementalSessionCount = cnt;
         }
+        this.lastSessionCountRefreshedAt = Date.now();
         return Math.max(cnt, this.incrementalSessionCount);
       } catch (err) {
         this.notePostgresFailure(err, Boolean(cfg.restUrl && cfg.serviceRoleKey));
@@ -2478,6 +2811,7 @@ export class SupabaseHybridVault {
     }
 
     if (cfg.restUrl && cfg.serviceRoleKey && !this.useFallbackForSessions) {
+      this.ioMetrics.dbReads++;
       const url = `${cfg.restUrl}/rest/v1/alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&select=phone`;
       const headers = buildSupabaseRestHeaders(
         cfg.serviceRoleKey,
@@ -2499,6 +2833,7 @@ export class SupabaseHybridVault {
         const total = parseRange(res.headers.get('content-range') || '');
         if (total !== null) {
           this.incrementalSessionCount = Math.max(total, this.incrementalSessionCount);
+          this.lastSessionCountRefreshedAt = Date.now();
           return this.incrementalSessionCount;
         }
       } catch {
@@ -2511,6 +2846,7 @@ export class SupabaseHybridVault {
           const total = parseRange(fbRes.headers['content-range'] || '');
           if (total !== null) {
             this.incrementalSessionCount = Math.max(total, this.incrementalSessionCount);
+            this.lastSessionCountRefreshedAt = Date.now();
             return this.incrementalSessionCount;
           }
         } catch {}
@@ -2552,12 +2888,9 @@ export class SupabaseHybridVault {
       const role: 'primary' | 'secondary' = entry.role === 'primary' ? 'primary' : 'secondary';
       const userJid = entry.userJid || `${cleanPhone}@s.whatsapp.net`;
       const cacheKey = `${cfg.scope}:${nodeScope}:${cleanPhone}`;
-      const contentHash = crypto
-        .createHash('sha256')
-        .update(JSON.stringify(entry.files), 'utf8')
-        .update(`:${role}:${userJid}`)
-        .digest('hex');
+      const contentHash = computeSessionContentHash(entry.files, role, userJid);
       if (this.lastSessionHashes.get(cacheKey) === contentHash) {
+        this.ioMetrics.skippedWrites++;
         skippedUnchanged++;
         continue;
       }
@@ -2600,6 +2933,7 @@ export class SupabaseHybridVault {
               );
               values.push(cfg.scope, nodeScope, r.phone, r.role, r.userJid, r.payloadEnc, now);
             }
+            this.ioMetrics.dbWrites++;
             await client.query(
               `INSERT INTO alix_wa_sessions (scope, node_scope, phone, role, user_jid, payload_enc, updated_at)
                VALUES ${placeholders.join(',')}
@@ -2635,6 +2969,7 @@ export class SupabaseHybridVault {
         const slice = pendingRows.slice(i, i + CHUNK);
         try {
           if (!this.useFallbackForSessions) {
+            this.ioMetrics.dbWrites++;
             const res = await this.restRequest(cfg, 'alix_wa_sessions?on_conflict=scope,node_scope,phone', {
               method: 'POST',
               headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
@@ -2735,12 +3070,13 @@ export class SupabaseHybridVault {
       files: entry.files,
       updatedAt: Number(entry.updatedAt || Date.now()),
     };
-    const contentHash = crypto
-      .createHash('sha256')
-      .update(JSON.stringify(payloadObj.files), 'utf8')
-      .update(`:${payloadObj.role}:${payloadObj.userJid}`)
-      .digest('hex');
+    const contentHash = computeSessionContentHash(
+      payloadObj.files,
+      payloadObj.role as 'primary' | 'secondary',
+      payloadObj.userJid
+    );
     if (this.lastSessionHashes.get(cacheKey) === contentHash) {
+      this.ioMetrics.skippedWrites++;
       return true;
     }
 
@@ -2752,6 +3088,7 @@ export class SupabaseHybridVault {
       try {
         const pool = this.getOrCreatePool(cfg.dbUrl!);
         await this.ensurePostgresSchema(pool);
+        this.ioMetrics.dbWrites++;
         await pool.query(
           `INSERT INTO alix_wa_sessions (scope, node_scope, phone, role, user_jid, payload_enc, updated_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -2778,6 +3115,7 @@ export class SupabaseHybridVault {
     if (cfg.restUrl && cfg.serviceRoleKey) {
       try {
         if (!this.useFallbackForSessions) {
+          this.ioMetrics.dbWrites++;
           const res = await this.restRequest(cfg, 'alix_wa_sessions?on_conflict=scope,node_scope,phone', {
             method: 'POST',
             headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
@@ -3001,11 +3339,7 @@ export class SupabaseHybridVault {
           primaryPhone = cleanPhone;
         }
         const cacheKey = `${cfg.scope}:${nodeScope}:${cleanPhone}`;
-        const hash = crypto
-          .createHash('sha256')
-          .update(JSON.stringify(decoded.files), 'utf8')
-          .update(`:${role}:${userJid}`)
-          .digest('hex');
+        const hash = computeSessionContentHash(decoded.files, role, userJid);
         this.lastSessionHashes.set(cacheKey, hash);
       }
       return { sessions, primaryPhone, decryptFailures };
@@ -3209,11 +3543,11 @@ export class SupabaseHybridVault {
     const cfg = getSupabaseVaultConfig(env);
     if (!cfg.configured || !payloadObj || typeof payloadObj !== 'object') return false;
 
-    // Hash stable payload (ignoring ephemeral updatedAt so identical data skips writes)
-    const { updatedAt: _ignoreTs, ...stableForHash } = payloadObj as Record<string, unknown>;
-    const hash = crypto.createHash('sha256').update(JSON.stringify(stableForHash), 'utf8').digest('hex');
+    // Canonical hash (sorted keys, ignoring ephemeral updatedAt) so unchanged rows skip DB writes completely
+    const hash = computeBotStateContentHash(payloadObj as Record<string, unknown>);
     const cacheKey = `${cfg.scope}:${stateKey}`;
     if (this.lastStateHashes.get(cacheKey) === hash) {
+      this.ioMetrics.skippedWrites++;
       return true;
     }
 
@@ -3225,6 +3559,7 @@ export class SupabaseHybridVault {
       try {
         const pool = this.getOrCreatePool(cfg.dbUrl!);
         await this.ensurePostgresSchema(pool);
+        this.ioMetrics.dbWrites++;
         await pool.query(
           `INSERT INTO alix_bot_state (scope, state_key, payload_enc, updated_at)
            VALUES ($1, $2, $3, $4)
@@ -3248,6 +3583,7 @@ export class SupabaseHybridVault {
     if (cfg.restUrl && cfg.serviceRoleKey) {
       try {
         if (!this.useFallbackForState) {
+          this.ioMetrics.dbWrites++;
           const res = await this.restRequest(cfg, 'alix_bot_state?on_conflict=scope,state_key', {
             method: 'POST',
             headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
@@ -3355,8 +3691,7 @@ export class SupabaseHybridVault {
           decryptFailures++;
           continue;
         }
-        const { updatedAt: _ignore, ...stableForHash } = decoded;
-        const hash = crypto.createHash('sha256').update(JSON.stringify(stableForHash), 'utf8').digest('hex');
+        const hash = computeBotStateContentHash(decoded);
         this.lastStateHashes.set(`${cfg.scope}:${key}`, hash);
 
         if (key === 'bot_settings' && decoded.botSettings && typeof decoded.botSettings === 'object') {

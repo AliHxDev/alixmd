@@ -8,6 +8,7 @@ import {
 } from './components/tenant/TenantCreatorWizard';
 import { TenantDashboard } from './components/tenant/TenantDashboard';
 import { TenantPublicPairPage } from './components/tenant/TenantPublicPairPage';
+import { MaintenancePage } from './components/MaintenancePage';
 import {
   RENDER_BACKEND_URL,
   apiFetch,
@@ -16,7 +17,7 @@ import {
   setSavedBackendBaseUrl,
   stripMountPrefix,
 } from './config/backendUrl';
-import type { BotStatus } from './types';
+import type { BotStatus, MaintenanceModeStatus } from './types';
 
 const ADMIN_TOKEN_KEY = 'ali_md_admin_token';
 
@@ -100,6 +101,15 @@ export default function App() {
   // Master Admin Auth State
   const [adminToken, setAdminToken] = useState<string | null>(() => {
     return typeof window !== 'undefined' ? localStorage.getItem(ADMIN_TOKEN_KEY) : null;
+  });
+
+  // Live Maintenance Mode State (synced with backend /api/maintenance/status)
+  const [maintenance, setMaintenance] = useState<MaintenanceModeStatus>({
+    websiteEnabled: false,
+    creatorEnabled: false,
+    message: '',
+    eta: '',
+    updatedAt: 0,
   });
   const [isAdminConfigured, setIsAdminConfigured] = useState(true);
   const [isAdminAuthenticated, setIsAdminAuthenticated] = useState(false);
@@ -251,6 +261,24 @@ export default function App() {
     [adminToken]
   );
 
+  // Fetch live maintenance mode status (non-cached so toggles apply immediately without redeploy)
+  const fetchMaintenanceStatus = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const res = await apiFetch('/api/maintenance/status', {
+        signal,
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const json = await res.json();
+      if (json.success && json.data) {
+        setMaintenance(json.data);
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
+    }
+  }, []);
+
   // Fetch live connection status
   const fetchStatus = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -264,6 +292,9 @@ export default function App() {
       const json = await res.json();
       if (json.success && json.data) {
         setStatus(json.data);
+        if (json.data.maintenance) {
+          setMaintenance(json.data.maintenance);
+        }
       }
     } catch (err: any) {
       if (err?.name === 'AbortError') return;
@@ -274,6 +305,7 @@ export default function App() {
   useEffect(() => {
     const controller = new AbortController();
     fetchStatus(controller.signal);
+    fetchMaintenanceStatus(controller.signal);
     checkAdminAuth();
     checkTenantAuth();
 
@@ -281,11 +313,19 @@ export default function App() {
       fetchStatus(controller.signal);
     }, 5000);
 
+    const onVisibility = () => {
+      if (!document.hidden) {
+        fetchMaintenanceStatus(controller.signal);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
     return () => {
       controller.abort();
       clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [fetchStatus, checkAdminAuth, checkTenantAuth]);
+  }, [fetchStatus, fetchMaintenanceStatus, checkAdminAuth, checkTenantAuth]);
 
   const handleSaveBackendUrl = (e: React.FormEvent) => {
     e.preventDefault();
@@ -566,6 +606,22 @@ export default function App() {
       </div>
     ) : null;
 
+  // FULL WEBSITE MAINTENANCE GATE: blocks all public & creator views while keeping Admin Panel 100% accessible
+  if (maintenance.websiteEnabled && viewMode !== 'admin') {
+    return (
+      <div className="min-h-screen flex flex-col bg-[#050811]">
+        {renderDeploySetupBar()}
+        {renderDeployModal()}
+        <MaintenancePage
+          variant="website"
+          maintenance={maintenance}
+          onRetry={() => fetchMaintenanceStatus()}
+          onOpenAdmin={() => navigateRoute('admin', '/bot/admin')}
+        />
+      </div>
+    );
+  }
+
   // MULTI-TENANT PUBLIC PAIRING PAGE (/pair/:slug)
   if (viewMode === 'tenant-pair') {
     return (
@@ -582,6 +638,21 @@ export default function App() {
 
   // MULTI-TENANT PRIVATE ADMIN DASHBOARD (/dashboard, /admindemohx, /studio)
   if (viewMode === 'tenant-dashboard') {
+    if (maintenance.creatorEnabled) {
+      return (
+        <div className="min-h-screen flex flex-col bg-[#F0F7FF]">
+          {renderDeploySetupBar()}
+          {renderDeployModal()}
+          <MaintenancePage
+            variant="creator"
+            maintenance={maintenance}
+            onRetry={() => fetchMaintenanceStatus()}
+            onBackToPortal={() => navigateRoute('portal', '/bot')}
+          />
+        </div>
+      );
+    }
+
     if (!tenantToken || !tenantBundle) {
       return (
         <div className="min-h-screen flex flex-col bg-[#F0F7FF]">
@@ -628,6 +699,21 @@ export default function App() {
 
   // MULTI-TENANT 5-STEP BOT CREATOR WIZARD (/create, /signup, /login)
   if (viewMode === 'tenant-create') {
+    if (maintenance.creatorEnabled) {
+      return (
+        <div className="min-h-screen flex flex-col bg-[#F0F7FF]">
+          {renderDeploySetupBar()}
+          {renderDeployModal()}
+          <MaintenancePage
+            variant="creator"
+            maintenance={maintenance}
+            onRetry={() => fetchMaintenanceStatus()}
+            onBackToPortal={() => navigateRoute('portal', '/bot')}
+          />
+        </div>
+      );
+    }
+
     const cleanCreatePath =
       typeof window !== 'undefined' ? stripMountPrefix(window.location.pathname).toLowerCase() : '';
     const initialTab = cleanCreatePath.startsWith('/login') ? 'login' : 'signup';
@@ -691,6 +777,8 @@ export default function App() {
           token={adminToken}
           onLogout={handleAdminLogout}
           publicStatus={status}
+          maintenanceStatus={maintenance}
+          onMaintenanceChanged={(next) => setMaintenance(next)}
           onBackToPublic={() => navigateRoute('portal', '/bot')}
         />
       ) : (

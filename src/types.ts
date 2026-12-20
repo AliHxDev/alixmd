@@ -12,6 +12,14 @@ export interface PairedEventInfo {
   pairedAt: number;
 }
 
+export interface MaintenanceModeStatus {
+  websiteEnabled: boolean;
+  creatorEnabled: boolean;
+  message: string;
+  eta: string;
+  updatedAt: number;
+}
+
 export interface BotStatus {
   connected: boolean;
   connectionState: 'idle' | 'pairing' | 'connecting' | 'open' | 'close';
@@ -28,6 +36,7 @@ export interface BotStatus {
   executedCommandsCount?: number;
   lastActivityAt?: number | null;
   sessionHealth?: 'Optimal' | 'Degraded' | 'Offline';
+  maintenance?: MaintenanceModeStatus;
 }
 
 export interface DynamicCommand {

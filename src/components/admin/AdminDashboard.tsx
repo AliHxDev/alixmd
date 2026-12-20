@@ -17,6 +17,7 @@ import {
   Activity,
   Bot,
   Megaphone,
+  Wrench,
 } from 'lucide-react';
 import { AdminOverview } from './AdminOverview.tsx';
 import { ConnectedSessions } from './ConnectedSessions.tsx';
@@ -27,6 +28,7 @@ import { BotControls } from './BotControls.tsx';
 import { BotSettings } from './BotSettings.tsx';
 import { AutoJoinManager } from './AutoJoinManager.tsx';
 import { CreatedBotsManager } from './CreatedBotsManager.tsx';
+import { MaintenanceSettings } from './MaintenanceSettings.tsx';
 import { ToastContainer, type ToastMessage } from './Toast.tsx';
 import { apiFetch } from '../../config/backendUrl.ts';
 import { triggerDownloadAllCommandsZip } from '../../utils/downloadCommandsZip.ts';
@@ -39,6 +41,7 @@ import type {
   RestartEvent,
   LogEntry,
   BotStatus,
+  MaintenanceModeStatus,
 } from '../../types.ts';
 
 interface AdminDashboardProps {
@@ -46,6 +49,8 @@ interface AdminDashboardProps {
   onLogout: () => void;
   onBackToPublic?: () => void;
   publicStatus: BotStatus | null;
+  maintenanceStatus?: MaintenanceModeStatus | null;
+  onMaintenanceChanged?: (next: MaintenanceModeStatus) => void;
 }
 
 export type AdminTab =
@@ -57,6 +62,7 @@ export type AdminTab =
   | 'send'
   | 'broadcast'
   | 'controls'
+  | 'maintenance'
   | 'settings';
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
@@ -64,8 +70,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onLogout,
   onBackToPublic,
   publicStatus,
+  maintenanceStatus,
+  onMaintenanceChanged,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
+  const [localMaintenance, setLocalMaintenance] = useState<MaintenanceModeStatus | null>(
+    maintenanceStatus ?? null
+  );
   const [createCommandSignal, setCreateCommandSignal] = useState(0);
   const [overviewData, setOverviewData] = useState<AdminOverviewData | null>(null);
   const [commands, setCommands] = useState<DynamicCommand[]>([]);
@@ -91,6 +102,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     activeTabRef.current = activeTab;
   }, [activeTab]);
+
+  useEffect(() => {
+    if (maintenanceStatus) {
+      setLocalMaintenance(maintenanceStatus);
+    }
+  }, [maintenanceStatus]);
+
+  const effectiveMaintenance = localMaintenance ?? maintenanceStatus ?? publicStatus?.maintenance ?? null;
+  const anyMaintenanceActive = Boolean(
+    effectiveMaintenance?.websiteEnabled || effectiveMaintenance?.creatorEnabled
+  );
 
   const addToast = useCallback((type: ToastMessage['type'], message: string) => {
     const id = Math.random().toString(36).substring(2, 9);
@@ -673,6 +695,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     { id: 'broadcast', label: 'Broadcast', icon: Megaphone, activeIconColor: 'text-blue-400' },
     { id: 'controls', label: 'Controls', icon: Zap, activeIconColor: 'text-amber-400' },
     { id: 'settings', label: 'Settings', icon: Settings, activeIconColor: 'text-slate-300' },
+    { id: 'maintenance', label: 'Maintenance', icon: Wrench, activeIconColor: 'text-amber-400' },
   ];
 
   const handleCreateCommandClick = () => {
@@ -793,6 +816,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* Main Executive Workspace Container */}
       <main className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-7 space-y-4 sm:space-y-6">
+        {anyMaintenanceActive && activeTab !== 'maintenance' && (
+          <div className="rounded-2xl bg-amber-50 border border-amber-300/90 px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 text-xs text-amber-950">
+            <div className="flex items-center gap-2.5 font-semibold">
+              <Wrench className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>
+                Maintenance Mode Active:{' '}
+                <strong>
+                  {effectiveMaintenance?.websiteEnabled && effectiveMaintenance?.creatorEnabled
+                    ? 'Full Website & Bot Creator'
+                    : effectiveMaintenance?.websiteEnabled
+                    ? 'Full Website'
+                    : 'Bot Creator Only'}
+                </strong>
+                . Admin access and running WhatsApp bots remain online.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('maintenance')}
+              className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-[11px] shrink-0 self-start sm:self-auto cursor-pointer"
+            >
+              Manage Maintenance
+            </button>
+          </div>
+        )}
+
         {/* =============================================================== */}
         {/* 4-CARD EXECUTIVE KPI RIBBON                                     */}
         {/* =============================================================== */}
@@ -911,7 +960,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {/* horizontal scroll) + Create/Export bar                          */}
         {/* Desktop (md+): sleek segmented pill bar + Emerald CTA           */}
         {/* =============================================================== */}
-        <div className="space-y-2.5 md:space-y-0 md:flex md:items-center md:justify-between md:gap-3">
+        <div className="space-y-2.5 md:space-y-0 md:flex md:items-center md:justify-between md:gap-2 xl:gap-3">
           {/* Mobile 3x3 Quick Navigation Grid */}
           <nav
             aria-label="Mobile Admin Workspace Tabs"
@@ -920,23 +969,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {navItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
+              const isMaintenanceTab = item.id === 'maintenance';
               return (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
                   className={`relative px-1.5 py-2 rounded-xl text-[11px] font-bold flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer min-h-[52px] ${
+                    isMaintenanceTab ? 'col-span-3 flex-row gap-2 min-h-[42px]' : ''
+                  } ${
                     isActive
                       ? 'bg-slate-900 text-white shadow-xs'
+                      : isMaintenanceTab && anyMaintenanceActive
+                      ? 'bg-amber-50 text-amber-900 border border-amber-300'
                       : 'text-slate-700 hover:text-slate-950 hover:bg-slate-100/80'
                   }`}
                 >
                   <Icon
                     className={`w-4 h-4 shrink-0 ${
-                      isActive ? item.activeIconColor : 'text-slate-500'
+                      isActive
+                        ? item.activeIconColor
+                        : isMaintenanceTab && anyMaintenanceActive
+                        ? 'text-amber-600'
+                        : 'text-slate-500'
                     }`}
                   />
                   <span className="truncate max-w-full leading-none">{item.label}</span>
+                  {isMaintenanceTab && anyMaintenanceActive && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 text-[9px] font-extrabold uppercase leading-none">
+                      ON
+                    </span>
+                  )}
                   {item.count !== undefined && item.count > 0 && (
                     <span
                       className={`absolute top-1 right-1 px-1 py-0.2 rounded text-[9px] font-mono font-bold tabular-nums leading-tight ${
@@ -979,31 +1042,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           {/* Desktop Segmented Navigation Bar */}
           <nav
             aria-label="Admin Workspace Tabs"
-            className="hidden md:flex exec-glass rounded-2xl p-1.5 items-center gap-0.5 lg:gap-1 overflow-x-auto no-scrollbar min-w-0"
+            className="hidden md:flex exec-glass rounded-2xl p-1 lg:p-1.5 items-center gap-0.5 2xl:gap-1 overflow-x-auto no-scrollbar min-w-0"
           >
             {navItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
+              const isMaintenanceTab = item.id === 'maintenance';
               return (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`px-2.5 lg:px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
+                  className={`px-1.5 xl:px-2 py-2 rounded-xl text-[11px] 2xl:text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer shrink-0 ${
                     isActive
                       ? 'bg-slate-900 text-white shadow-sm'
+                      : isMaintenanceTab && anyMaintenanceActive
+                      ? 'bg-amber-50 text-amber-900 border border-amber-300'
                       : 'text-slate-700 hover:text-slate-950 hover:bg-slate-100/80'
                   }`}
                 >
                   <Icon
                     className={`w-3.5 h-3.5 shrink-0 ${
-                      isActive ? item.activeIconColor : 'text-slate-500'
+                      isActive
+                        ? item.activeIconColor
+                        : isMaintenanceTab && anyMaintenanceActive
+                        ? 'text-amber-600'
+                        : 'text-slate-500'
                     }`}
                   />
                   <span className="whitespace-nowrap">{item.label}</span>
+                  {isMaintenanceTab && anyMaintenanceActive && (
+                    <span className="px-1 py-0.5 rounded bg-amber-500 text-slate-950 text-[9px] font-extrabold uppercase leading-none">
+                      ON
+                    </span>
+                  )}
                   {item.count !== undefined && item.count > 0 && (
                     <span
-                      className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono font-bold tabular-nums ${
+                      className={`px-1 py-0.5 rounded text-[9px] 2xl:text-[10px] font-mono font-bold tabular-nums leading-none ${
                         isActive ? 'bg-white/15 text-white' : 'bg-slate-200/70 text-slate-700'
                       }`}
                     >
@@ -1019,10 +1094,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <button
             type="button"
             onClick={handleCreateCommandClick}
-            className="hidden md:flex exec-emerald-btn px-3.5 py-2.5 rounded-xl text-xs font-bold items-center justify-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+            className="hidden md:flex exec-emerald-btn px-2.5 2xl:px-3 py-2 rounded-xl text-xs font-bold items-center justify-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
           >
-            <Plus className="w-4 h-4 shrink-0" />
-            <span>Create Command</span>
+            <Plus className="w-3.5 h-3.5 shrink-0" />
+            <span className="2xl:hidden">Create</span>
+            <span className="hidden 2xl:inline">Create Command</span>
           </button>
         </div>
 
@@ -1131,6 +1207,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   recentLogs={recentLogs}
                   workerStatus={overviewData?.bot.workerStatus}
                   isWhatsappConnected={isConnected}
+                />
+              )}
+
+              {activeTab === 'maintenance' && (
+                <MaintenanceSettings
+                  token={token}
+                  onStatusChanged={(next) => {
+                    setLocalMaintenance(next);
+                    onMaintenanceChanged?.(next);
+                  }}
+                  onNotify={(type, msg) => addToast(type, msg)}
                 />
               )}
 

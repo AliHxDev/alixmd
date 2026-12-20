@@ -492,6 +492,75 @@ export class SessionSyncThrottle {
 }
 
 /**
+ * Pure, timer-free exponential backoff tracker with a max-attempt cap.
+ * Prevents aggressive retry loops when Supabase/network writes fail transiently.
+ */
+export class RetryBackoff {
+  private readonly states = new Map<string, { attempts: number; nextAllowedAt: number }>();
+  private readonly delaysMs: number[];
+  private readonly maxAttempts: number;
+
+  constructor(
+    delaysMs: number[] = [5_000, 15_000, 45_000, 120_000, 300_000],
+    maxAttempts = 5
+  ) {
+    this.delaysMs = delaysMs.length > 0 ? delaysMs.map((d) => Math.max(500, d)) : [5_000];
+    this.maxAttempts = Math.max(1, maxAttempts);
+  }
+
+  public canAttempt(key: string, now = Date.now(), force = false): boolean {
+    const cleanKey = String(key || '').trim();
+    if (!cleanKey) return false;
+    if (force) return true;
+    const st = this.states.get(cleanKey);
+    if (!st) return true;
+    if (st.attempts >= this.maxAttempts) return false;
+    return now >= st.nextAllowedAt;
+  }
+
+  public recordFailure(key: string, now = Date.now()): { attempts: number; delayMs: number; exhausted: boolean } {
+    const cleanKey = String(key || '').trim();
+    const prev = this.states.get(cleanKey);
+    const attempts = (prev?.attempts || 0) + 1;
+    const delayMs = this.delaysMs[Math.min(attempts - 1, this.delaysMs.length - 1)];
+    const exhausted = attempts >= this.maxAttempts;
+    this.states.set(cleanKey, { attempts, nextAllowedAt: now + delayMs });
+    if (this.states.size > 500) {
+      const oldest = this.states.keys().next().value;
+      if (oldest) this.states.delete(oldest);
+    }
+    return { attempts, delayMs, exhausted };
+  }
+
+  public recordSuccess(key: string): void {
+    const cleanKey = String(key || '').trim();
+    if (cleanKey) this.states.delete(cleanKey);
+  }
+
+  public getDelayMs(key: string): number {
+    const st = this.states.get(String(key || '').trim());
+    if (!st || st.attempts === 0) return 0;
+    return this.delaysMs[Math.min(st.attempts - 1, this.delaysMs.length - 1)];
+  }
+
+  public getAttempts(key: string): number {
+    return this.states.get(String(key || '').trim())?.attempts || 0;
+  }
+
+  public isExhausted(key: string): boolean {
+    return this.getAttempts(key) >= this.maxAttempts;
+  }
+
+  public clear(key?: string): void {
+    if (key) {
+      this.states.delete(key);
+    } else {
+      this.states.clear();
+    }
+  }
+}
+
+/**
  * Lightweight FIFO concurrency semaphore to prevent parallel heavy media downloads
  * (e.g. multiple simultaneous 15-24 MB TikTok/Instagram/YouTube buffers across 3+ sessions)
  * from spiking RSS above Render's 512 MB hard limit.

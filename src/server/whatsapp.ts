@@ -283,6 +283,7 @@ import {
   pickHighestWaVersion,
   parseWaClientRevisionFromText,
   SessionSyncThrottle,
+  RetryBackoff,
   AsyncConcurrencyLimiter,
   evaluateMemoryPressureLevel,
   BoundedTtlCache,
@@ -1461,6 +1462,12 @@ class WhatsAppService {
   private settingsVaultDirtyAfterFlush = false;
   private activeSettingsFlushPromise: Promise<boolean> | null = null;
   private sessionDbSyncThrottle = new SessionSyncThrottle(25_000);
+  private sessionCloudSyncThrottle = new SessionSyncThrottle(120_000);
+  private dirtyCloudSessionPhones = new Set<string>();
+  private supabaseSessionRetryBackoff = new RetryBackoff([5_000, 15_000, 45_000, 120_000, 300_000], 5);
+  private supabaseStateRetryBackoff = new RetryBackoff([5_000, 15_000, 45_000, 120_000, 300_000], 5);
+  private pendingAutoReactStats = new Map<string, { reactedCount: number; lastBoostAt: number }>();
+  private autoReactStatsFlushTimer: NodeJS.Timeout | null = null;
   private cloudVaultSyncThrottle = new SessionSyncThrottle(60_000);
   private isFlushingCloudVault = false;
   private activeCloudFlushPromise: Promise<boolean> | null = null;
@@ -5176,25 +5183,36 @@ class WhatsAppService {
               sessionString: 'ALIXMD~' + Buffer.from(essential['creds.json']).toString('base64'),
               connectedAt: nowTs,
             });
-            if (!options?.skipCloudSync && isSupabaseVaultConfigured()) {
-              const entry: VaultSessionEntry = {
-                phone: cleanPhone,
-                role: isPrimary ? 'primary' : 'secondary',
-                userJid,
-                updatedAt: nowTs,
-                files: essential,
-              };
-              const targetNodeScope = this.getSupabaseNodeScope();
-              supabaseSyncedOk = await supabaseVault
-                .upsertSessionRow(targetNodeScope, entry)
-                .catch(() => false);
-              if (!supabaseSyncedOk) {
-                await new Promise((r) => setTimeout(r, 600));
+            if (isSupabaseVaultConfigured()) {
+              // Always track dirty state once written safely to local disk + SQLite.
+              this.dirtyCloudSessionPhones.add(cleanPhone);
+              const shouldPushCloudNow =
+                !options?.skipCloudSync &&
+                (force ||
+                  (this.sessionCloudSyncThrottle.shouldSync(cleanPhone, nowTs, false) &&
+                    this.supabaseSessionRetryBackoff.canAttempt(cleanPhone, nowTs, false)));
+              if (shouldPushCloudNow) {
+                const entry: VaultSessionEntry = {
+                  phone: cleanPhone,
+                  role: isPrimary ? 'primary' : 'secondary',
+                  userJid,
+                  updatedAt: nowTs,
+                  files: essential,
+                };
+                const targetNodeScope = this.getSupabaseNodeScope();
                 supabaseSyncedOk = await supabaseVault
                   .upsertSessionRow(targetNodeScope, entry)
                   .catch(() => false);
+                if (supabaseSyncedOk) {
+                  this.sessionCloudSyncThrottle.markSynced(cleanPhone, nowTs);
+                  this.supabaseSessionRetryBackoff.recordSuccess(cleanPhone);
+                  this.dirtyCloudSessionPhones.delete(cleanPhone);
+                  this.lastSupabaseSessionWriteFailed = false;
+                } else {
+                  this.supabaseSessionRetryBackoff.recordFailure(cleanPhone, nowTs);
+                  this.lastSupabaseSessionWriteFailed = true;
+                }
               }
-              this.lastSupabaseSessionWriteFailed = !supabaseSyncedOk;
             }
           }
         } catch {}
@@ -5224,9 +5242,6 @@ class WhatsAppService {
           this.scheduleWorkerVaultPushToPrimary(PAIRING_DB_SYNC_DELAY_MS + 200);
           this.scheduleSupabaseBotStateSync(PAIRING_CLOUD_SYNC_DELAY_MS);
         }
-      }
-      if (!supabaseSyncedOk) {
-        this.sessionDbSyncThrottle.clear(cleanPhone);
       }
       return supabaseSyncedOk;
     } catch (err: any) {
@@ -5968,18 +5983,43 @@ class WhatsAppService {
     return isSupabaseVaultConfigured();
   }
 
-  public async flushAllLocalSessionsToSupabaseNow(): Promise<number> {
+  public async flushAllLocalSessionsToSupabaseNow(options?: { onlyDirty?: boolean }): Promise<number> {
     if (!isSupabaseVaultConfigured()) return 0;
+    if (options?.onlyDirty && this.dirtyCloudSessionPhones.size === 0) {
+      return 0;
+    }
+    const nowTs = Date.now();
+    if (options?.onlyDirty && !this.supabaseSessionRetryBackoff.canAttempt('__batch__', nowTs, false)) {
+      return 0;
+    }
     const nodeScope = this.getSupabaseNodeScope();
     try {
       const localSessions = this.exportLocalVaultSessions();
-      const entries = Object.values(localSessions);
+      const entries = Object.values(localSessions).filter((entry) => {
+        if (!options?.onlyDirty) return true;
+        const clean = String(entry?.phone || '').replace(/\D/g, '');
+        return Boolean(clean && this.dirtyCloudSessionPhones.has(clean));
+      });
       if (entries.length === 0) return 0;
       const res = await supabaseVault.upsertSessionsBatch(nodeScope, entries);
       this.lastSupabaseSessionWriteFailed = res.failed > 0;
+      if (res.failed === 0) {
+        this.supabaseSessionRetryBackoff.recordSuccess('__batch__');
+        for (const e of entries) {
+          const clean = String(e?.phone || '').replace(/\D/g, '');
+          if (clean) {
+            this.dirtyCloudSessionPhones.delete(clean);
+            this.sessionCloudSyncThrottle.markSynced(clean, nowTs);
+            this.supabaseSessionRetryBackoff.recordSuccess(clean);
+          }
+        }
+      } else {
+        this.supabaseSessionRetryBackoff.recordFailure('__batch__', nowTs);
+      }
       return res.synced;
     } catch {
       this.lastSupabaseSessionWriteFailed = true;
+      this.supabaseSessionRetryBackoff.recordFailure('__batch__', nowTs);
       return 0;
     }
   }
@@ -6200,17 +6240,26 @@ class WhatsAppService {
         this.lastSupabaseStateWriteFailed = !allOk;
         if (allOk) {
           this.hasPendingAdminMutation = false;
+          this.supabaseStateRetryBackoff.recordSuccess('bot_state');
+        } else {
+          this.supabaseStateRetryBackoff.recordFailure('bot_state', Date.now());
         }
         return allOk;
       } catch {
         this.lastSupabaseStateWriteFailed = true;
+        this.supabaseStateRetryBackoff.recordFailure('bot_state', Date.now());
         return false;
       } finally {
         this.isFlushingSupabaseState = false;
         this.activeSupabaseStateFlushPromise = null;
         if (this.supabaseStateDirtyAfterFlush && !this.isShuttingDown) {
           this.supabaseStateDirtyAfterFlush = false;
-          this.scheduleSupabaseBotStateSync(600);
+          const retryDelay = this.lastSupabaseStateWriteFailed
+            ? Math.max(5_000, this.supabaseStateRetryBackoff.getDelayMs('bot_state'))
+            : 600;
+          if (!this.lastSupabaseStateWriteFailed || !this.supabaseStateRetryBackoff.isExhausted('bot_state')) {
+            this.scheduleSupabaseBotStateSync(retryDelay);
+          }
         }
       }
     };
@@ -6528,17 +6577,18 @@ class WhatsAppService {
     }
     try {
       const runSequentialSync = async (): Promise<boolean> => {
-        // Flush lightweight state (bot_settings, commands_snapshot, auto_joins) & cluster servers FIRST
-        // so saving settings or adding servers NEVER times out behind heavy WhatsApp session uploads!
+        // Flush only dirty/relevant state FIRST so saving settings NEVER triggers unnecessary
+        // account snapshots or cluster server rewrites.
         let sbStateOk = true;
         let sbServersOk = true;
         if (!sessionCloudSync.isWorkerNode()) {
-          const [stateRes, srvRes] = await Promise.all([
-            this.flushSupabaseBotStateNow().catch(() => false),
-            this.syncClusterServersToSupabaseNow({ timeoutMs: 3500 }).catch(() => false),
-          ]);
-          sbStateOk = stateRes;
-          sbServersOk = srvRes;
+          const tasks: Promise<boolean>[] = [this.flushSupabaseBotStateNow().catch(() => false)];
+          if (this.supabaseDirtyServers) {
+            tasks.push(this.syncClusterServersToSupabaseNow({ timeoutMs: 3500 }).catch(() => false));
+          }
+          const results = await Promise.all(tasks);
+          sbStateOk = results[0];
+          sbServersOk = results.length > 1 ? results[1] : true;
         }
         const sbAccountsOk =
           !sessionCloudSync.isWorkerNode() && this.supabaseDirtyAccounts
@@ -6547,7 +6597,10 @@ class WhatsAppService {
                 syncServers: false,
               }).catch(() => false)
             : true;
-        const sbSessionsCount = await this.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
+        const sbSessionsCount =
+          this.dirtyCloudSessionPhones.size > 0
+            ? await this.flushAllLocalSessionsToSupabaseNow({ onlyDirty: true }).catch(() => 0)
+            : 0;
         return Boolean((sbStateOk && sbServersOk && sbAccountsOk) || sbSessionsCount > 0);
       };
       const ok = await Promise.race([
@@ -6558,29 +6611,48 @@ class WhatsAppService {
         }),
       ]);
       if (!ok || this.lastSupabaseStateWriteFailed || this.lastSupabaseSessionWriteFailed) {
-        this.scheduleSupabaseBotStateSync(1000);
-        this.scheduleSupabaseSync(1200, { syncAccounts: true, syncServers: true });
+        if (!this.supabaseStateRetryBackoff.isExhausted('bot_state')) {
+          const retryDelay = Math.max(5_000, this.supabaseStateRetryBackoff.getDelayMs('bot_state'));
+          this.scheduleSupabaseBotStateSync(retryDelay);
+          if (this.supabaseDirtyAccounts || this.supabaseDirtyServers) {
+            this.scheduleSupabaseSync(retryDelay, {
+              syncAccounts: this.supabaseDirtyAccounts,
+              syncServers: this.supabaseDirtyServers,
+            });
+          }
+        }
       }
       return ok;
     } catch {
-      this.scheduleSupabaseBotStateSync(1000);
-      this.scheduleSupabaseSync(1200, { syncAccounts: true, syncServers: true });
+      const fail = this.supabaseStateRetryBackoff.recordFailure('bot_state', Date.now());
+      if (!fail.exhausted) {
+        this.scheduleSupabaseBotStateSync(fail.delayMs);
+      }
       return false;
     }
   }
 
-  public scheduleCloudVaultSync(delayMs = 4500, urgent = false, _forceGithubFallback = false): void {
+  public scheduleCloudVaultSync(
+    delayMs = 4500,
+    urgent = false,
+    _forceGithubFallback = false,
+    scope?: { syncAccounts?: boolean; syncServers?: boolean }
+  ): void {
     if (this.isShuttingDown || this.isApplyingVaultRestore) return;
     if (urgent) {
       this.hasPendingAdminMutation = true;
     }
     if (!isSupabaseVaultConfigured()) return;
     if (!sessionCloudSync.isWorkerNode()) {
-      this.scheduleSupabaseBotStateSync(urgent ? Math.max(300, Math.min(delayMs, 1500)) : Math.max(1500, delayMs));
-      if (urgent) {
+      this.scheduleSupabaseBotStateSync(
+        urgent ? Math.max(300, Math.min(delayMs, 1500)) : Math.max(1500, delayMs)
+      );
+      const shouldSyncAccounts = Boolean(scope?.syncAccounts ?? this.supabaseDirtyAccounts);
+      const shouldSyncServers = Boolean(scope?.syncServers ?? this.supabaseDirtyServers);
+      if (shouldSyncAccounts || shouldSyncServers) {
         this.scheduleSupabaseSync(Math.max(400, Math.min(delayMs, 2000)), {
-          syncAccounts: true,
-          syncServers: true,
+          syncAccounts: shouldSyncAccounts,
+          syncServers: shouldSyncServers,
         });
       }
     }
@@ -6731,6 +6803,12 @@ class WhatsAppService {
       clearInterval(this.channelAutoReactWatcherTimer);
       this.channelAutoReactWatcherTimer = null;
     }
+    if (this.autoReactStatsFlushTimer) {
+      clearTimeout(this.autoReactStatsFlushTimer);
+      this.autoReactStatsFlushTimer = null;
+    }
+    // Persist any batched channel auto-reaction counters into SQLite before shutdown flush
+    this.flushPendingAutoReactStatsNow(false);
     for (const timer of this.secondaryReconnectTimers.values()) {
       clearTimeout(timer);
     }
@@ -6889,9 +6967,16 @@ class WhatsAppService {
           if (!hasLocalData) return;
 
           if (isSupabaseVaultConfigured()) {
-            await this.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
+            const hadDirtySessions =
+              this.dirtyCloudSessionPhones.size > 0 || this.lastSupabaseSessionWriteFailed;
+            // Only scan/upload sessions that changed locally or previously failed cloud upload.
+            if (hadDirtySessions) {
+              await this.flushAllLocalSessionsToSupabaseNow({ onlyDirty: true }).catch(() => 0);
+            }
             if (sessionCloudSync.isWorkerNode()) {
-              await this.pushWorkerVaultToPrimaryNow(4000).catch(() => false);
+              if (hadDirtySessions) {
+                await this.pushWorkerVaultToPrimaryNow(4000).catch(() => false);
+              }
             } else {
               const sbStatus = supabaseVault.getStatus();
               const needsAccountsPush =
@@ -6910,7 +6995,10 @@ class WhatsAppService {
                   syncServers: needsServersPush,
                 }).catch(() => false);
               }
-              if (this.hasPendingAdminMutation || this.lastSupabaseStateWriteFailed) {
+              if (
+                (this.hasPendingAdminMutation || this.lastSupabaseStateWriteFailed) &&
+                this.supabaseStateRetryBackoff.canAttempt('bot_state')
+              ) {
                 await this.flushSupabaseBotStateNow().catch(() => false);
               }
             }
@@ -12026,14 +12114,21 @@ class WhatsAppService {
 
   private recordAutoReactStats(jid: string, channelName: string, serverId: string, boostResult: BoostPostResult): void {
     try {
-      const latestSettings = botDb.getSettings();
-      const latestCfg = normalizeChannelAutoReactConfig(latestSettings[CHANNEL_AUTO_REACT_SETTING_KEY]);
-      const targetRule = latestCfg.channels.find((c) => c.jid === jid);
-      if (targetRule) {
-        targetRule.totalReactions += boostResult.reactedCount;
-        targetRule.lastBoostAt = Date.now();
-        botDb.updateSetting(CHANNEL_AUTO_REACT_SETTING_KEY, JSON.stringify(latestCfg));
-        this.scheduleSettingsVaultSync(1500);
+      const prev = this.pendingAutoReactStats.get(jid);
+      this.pendingAutoReactStats.set(jid, {
+        reactedCount: (prev?.reactedCount || 0) + boostResult.reactedCount,
+        lastBoostAt: Date.now(),
+      });
+      // Batch stats persistence every 5 minutes (and on graceful shutdown) instead of rewriting
+      // the entire encrypted bot_settings row 1.5s after every single channel post.
+      if (!this.autoReactStatsFlushTimer && !this.isShuttingDown) {
+        this.autoReactStatsFlushTimer = setTimeout(() => {
+          this.autoReactStatsFlushTimer = null;
+          this.flushPendingAutoReactStatsNow(true);
+        }, 5 * 60_000);
+        if (this.autoReactStatsFlushTimer.unref) {
+          this.autoReactStatsFlushTimer.unref();
+        }
       }
     } catch {}
 
@@ -12044,6 +12139,31 @@ class WhatsAppService {
       `🔥 Channel Auto-React boosted ${channelName} (post #${serverId}) with ${boostResult.reactedCount}/${boostResult.totalSessions} session(s): ${emojiSummary}`,
       'success'
     );
+  }
+
+  private flushPendingAutoReactStatsNow(scheduleVaultSync = true): void {
+    if (this.pendingAutoReactStats.size === 0) return;
+    const batch = Array.from(this.pendingAutoReactStats.entries());
+    this.pendingAutoReactStats.clear();
+    try {
+      const latestSettings = botDb.getSettings();
+      const latestCfg = normalizeChannelAutoReactConfig(latestSettings[CHANNEL_AUTO_REACT_SETTING_KEY]);
+      let changed = false;
+      for (const [jid, delta] of batch) {
+        const targetRule = latestCfg.channels.find((c) => c.jid === jid);
+        if (targetRule && delta.reactedCount > 0) {
+          targetRule.totalReactions += delta.reactedCount;
+          targetRule.lastBoostAt = Math.max(targetRule.lastBoostAt || 0, delta.lastBoostAt);
+          changed = true;
+        }
+      }
+      if (changed) {
+        botDb.updateSetting(CHANNEL_AUTO_REACT_SETTING_KEY, JSON.stringify(latestCfg));
+        if (scheduleVaultSync) {
+          this.scheduleSettingsVaultSync(2000);
+        }
+      }
+    } catch {}
   }
 
   private async handleIncomingStatusBroadcast(params: {
