@@ -2521,34 +2521,113 @@ export function handleCommand(
             );
           }
 
+          // Detect if user ran `.chreactboost on <channel-link/JID/code/reply> [emojis]` for a channel not yet saved
+          const onRestText = cmdArgs.slice(1).join(' ').trim();
+          const onTarget =
+            (sub === 'on' || sub === 'enable' || sub === 'start') && (onRestText || msgObj?.message?.extendedTextMessage?.contextInfo?.quotedMessage)
+              ? channelTools.extractChannelTarget(msgObj, onRestText)
+              : null;
+          let onShouldAddNewChannel = false;
+
           // Toggle ON
           if (sub === 'on' || sub === 'enable' || sub === 'start') {
-            const selector = cmdArgs.slice(1).join(' ').trim();
-            if (selector) {
-              const idx = findRuleIndex(cfg, selector);
-              if (idx === -1) {
-                return `❌ Channel \`${selector}\` not found in your auto-react list.\nType \`${configuredPrefix}${activeCmdLabel} list\` to view saved channels.`;
-              }
-              cfg.channels[idx].enabled = true;
+            const selector = onRestText;
+            const hasSelectorIdx = selector ? findRuleIndex(cfg, selector) : -1;
+            const hasFirstTokIdx = cmdArgs[1] ? findRuleIndex(cfg, cmdArgs[1]) : -1;
+            const matchedIdx = hasSelectorIdx >= 0 ? hasSelectorIdx : hasFirstTokIdx;
+
+            if (matchedIdx >= 0) {
+              const targetRule = cfg.channels[matchedIdx];
+              targetRule.enabled = true;
               cfg.enabled = true;
+              // Optional inline emojis when enabling by selector: `.chreactboost on 1 🔥❤️`
+              if (hasSelectorIdx === -1 && cmdArgs.length >= 3) {
+                const inlineEmojis = parseEmojiList(cmdArgs.slice(2).join(' '));
+                if (inlineEmojis.length > 0) targetRule.emojis = inlineEmojis;
+              }
+              if (options.sock) {
+                if (typeof options.sock.newsletterFollow === 'function') {
+                  await runBoundedStep(
+                    Promise.resolve(options.sock.newsletterFollow(targetRule.jid)),
+                    3000,
+                    undefined
+                  ).catch(() => {});
+                }
+                if (typeof options.sock.subscribeNewsletterUpdates === 'function') {
+                  void runBoundedStep(
+                    Promise.resolve(options.sock.subscribeNewsletterUpdates(targetRule.jid)),
+                    2500,
+                    null
+                  );
+                }
+              }
               saveAutoCfg(cfg);
               await reactCommandMessage('✅');
-              return `✅ *Channel Auto-React ENABLED* for *${cfg.channels[idx].name}*!\n🎭 Emojis: ${cfg.channels[idx].emojis.join(' ')}`;
+              return `✅ *Channel Auto-React ENABLED* for *${targetRule.name}*!\n🎭 Emojis: ${targetRule.emojis.join(' ')}`;
             }
-            cfg.enabled = true;
-            saveAutoCfg(cfg);
-            await reactCommandMessage('✅');
-            if (cfg.channels.length === 0) {
+
+            if (
+              onTarget ||
+              /(?:whatsapp\.com|wa\.me)\/channel\//i.test(selector) ||
+              /@newsletter/i.test(selector) ||
+              /^0029[a-zA-Z0-9_-]{10,30}/i.test(selector)
+            ) {
+              // Fall through to the permanent set/add handler below so `.chreactboost on <link> 🔥❤️` just works!
+              onShouldAddNewChannel = true;
+            } else if (selector) {
+              return `❌ Channel \`${selector}\` not found in your auto-react list.\nType \`${configuredPrefix}${activeCmdLabel} list\` to view saved channels, or \`${configuredPrefix}${activeCmdLabel} set <channel-link> 🔥❤️\`.`;
+            } else {
+              cfg.enabled = true;
+              // If user previously paused individual channels (or all were off), re-enable them so `.chreactboost on` actually activates!
+              if (cfg.channels.length > 0 && !cfg.channels.some((c) => c.enabled)) {
+                for (const c of cfg.channels) {
+                  c.enabled = true;
+                }
+              }
+              const enabledChannels = cfg.channels.filter((c) => c.enabled);
+              saveAutoCfg(cfg);
+              if (options.sock && enabledChannels.length > 0) {
+                const sessionsForFollow = cfg.allSessions ? liveSessionsAll : collectLiveSessions(false);
+                void runBoundedStep(
+                  Promise.all(
+                    enabledChannels.map(async (rule) => {
+                      await Promise.all(
+                        sessionsForFollow.map(async (s) => {
+                          if (typeof s.sock?.newsletterFollow === 'function') {
+                            await runBoundedStep(
+                              Promise.resolve(s.sock.newsletterFollow(rule.jid)),
+                              2500,
+                              undefined
+                            ).catch(() => {});
+                          }
+                        })
+                      );
+                      if (typeof options.sock?.subscribeNewsletterUpdates === 'function') {
+                        await runBoundedStep(
+                          Promise.resolve(options.sock.subscribeNewsletterUpdates(rule.jid)),
+                          2500,
+                          null
+                        ).catch(() => {});
+                      }
+                    })
+                  ),
+                  6000,
+                  []
+                );
+              }
+              await reactCommandMessage('✅');
+              if (cfg.channels.length === 0) {
+                return (
+                  `✅ *Channel Auto-React is now ON!*\n\n` +
+                  `📌 Now set your WhatsApp Channel permanently:\n` +
+                  `\`${configuredPrefix}${activeCmdLabel} set https://whatsapp.com/channel/YOUR_LINK 🔥❤️👑⚡\``
+                );
+              }
               return (
-                `✅ *Channel Auto-React is now ON!*\n\n` +
-                `📌 Now set your WhatsApp Channel permanently:\n` +
-                `\`${configuredPrefix}${activeCmdLabel} set https://whatsapp.com/channel/YOUR_LINK 🔥❤️👑⚡\``
+                `✅ *Channel Auto-React is now ACTIVE (24/7)!*\n` +
+                `📢 Watching *${enabledChannels.length}* channel(s) across *${cfg.allSessions ? totalClusterLiveSessions : 1}* live session(s).`
               );
             }
-            return (
-              `✅ *Channel Auto-React is now ACTIVE (24/7)!*\n` +
-              `📢 Watching *${cfg.channels.filter((c) => c.enabled).length}* channel(s) across *${cfg.allSessions ? totalClusterLiveSessions : 1}* live session(s).`
-            );
           }
 
           // Toggle OFF
@@ -2675,6 +2754,7 @@ export function handleCommand(
             sub === 'pin' ||
             sub === 'watch' ||
             sub === 'setchannel' ||
+            onShouldAddNewChannel ||
             looksLikeChannelInput
           ) {
             const payloadArgs = looksLikeChannelInput ? cmdArgs : cmdArgs.slice(1);
@@ -2736,6 +2816,27 @@ export function handleCommand(
               return `❌ Could not resolve Newsletter JID for that link. Please check the WhatsApp Channel link and try again.`;
             }
 
+            // Follow channel on the active socket FIRST so subscribeNewsletterUpdates & newsletterFetchMessages
+            // reliably return live updates and the latest post baseline ID without skipping the very next post.
+            let followedSessions = 0;
+            let primaryAlreadyFollowed = false;
+            if (options.sock && typeof options.sock.newsletterFollow === 'function') {
+              try {
+                await runBoundedStep(
+                  Promise.resolve(options.sock.newsletterFollow(resolvedJid)),
+                  3500,
+                  undefined
+                );
+                followedSessions += 1;
+                primaryAlreadyFollowed = true;
+              } catch (fErr: any) {
+                if (/409|already|following|Unexpected token|not valid JSON/i.test(String(fErr?.message || ''))) {
+                  followedSessions += 1;
+                  primaryAlreadyFollowed = true;
+                }
+              }
+            }
+
             // Seed current latest post ID as baseline so a post sent right after saving triggers immediately
             // without ever reacting to historical posts, and subscribe to live newsletter updates.
             let initialBaselineServerId: number | undefined;
@@ -2749,8 +2850,8 @@ export function handleCommand(
               }
               if (typeof options.sock.newsletterFetchMessages === 'function') {
                 const fetchedLatest = await runBoundedStep<any>(
-                  Promise.resolve(options.sock.newsletterFetchMessages(resolvedJid, 1)),
-                  2500,
+                  Promise.resolve(options.sock.newsletterFetchMessages(resolvedJid, 3)),
+                  3000,
                   null
                 );
                 if (fetchedLatest) {
@@ -2771,13 +2872,15 @@ export function handleCommand(
             });
             saveAutoCfg(nextCfg);
 
-            // Auto-follow channel across ALL live sessions (local + all cluster servers) with strict timeout
-            let followedSessions = 0;
+            // Auto-follow channel across remaining live sessions (local + all cluster servers) with strict timeout
             const sessionsToFollow = nextCfg.allSessions ? liveSessionsAll : collectLiveSessions(false);
+            const remainingLocalFollow = primaryAlreadyFollowed
+              ? sessionsToFollow.filter((s) => s.sock !== options.sock)
+              : sessionsToFollow;
             const [, clusterFollow] = await Promise.all([
               runBoundedStep(
                 Promise.all(
-                  sessionsToFollow.map(async (s) => {
+                  remainingLocalFollow.map(async (s) => {
                     if (typeof s.sock?.newsletterFollow === 'function') {
                       try {
                         await runBoundedStep(
@@ -2899,17 +3002,23 @@ export function handleCommand(
         }
         if (!serverId && typeof options.sock.newsletterFetchMessages === 'function') {
           const recent = await runBoundedStep<any>(
-            Promise.resolve().then(() => options.sock.newsletterFetchMessages('jid', jid, 5)),
+            Promise.resolve().then(() => options.sock.newsletterFetchMessages(jid, 5)),
             5500,
             null
           );
           if (recent) {
             const posts = channelTools.postsOf(recent);
             for (const p of posts) {
-              const sid = String(p?.server_id || p?.serverId || p?.key?.server_id || '').trim();
+              const sid = String(p?.server_id || p?.serverId || p?.attrs?.server_id || p?.key?.server_id || '').trim();
               if (/^\d{1,12}$/.test(sid)) {
                 serverId = sid;
                 break;
+              }
+            }
+            if (!serverId) {
+              const ids = extractNewsletterServerIds(recent);
+              if (ids.length > 0) {
+                serverId = String(ids[ids.length - 1]);
               }
             }
           }

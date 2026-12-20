@@ -11840,21 +11840,26 @@ class WhatsAppService {
     let triggeredPosts = 0;
     try {
       const sock = pollSession.sock;
-      const now = Date.now();
       for (const rule of enabledChannels) {
         if (this.isShuttingDown) break;
         try {
-          // Best-effort subscribe to WhatsApp live newsletter updates once per channel per boot
-          if (
-            !this.channelAutoReactSubscribedJids.has(rule.jid) &&
-            typeof sock.subscribeNewsletterUpdates === 'function'
-          ) {
+          // Best-effort follow + subscribe to WhatsApp live newsletter updates once per channel per boot
+          if (!this.channelAutoReactSubscribedJids.has(rule.jid)) {
             this.channelAutoReactSubscribedJids.add(rule.jid);
-            void withTimeout(
-              Promise.resolve(sock.subscribeNewsletterUpdates(rule.jid)),
-              2500,
-              'subscribeNewsletterUpdates timeout'
-            ).catch(() => {});
+            if (typeof sock.newsletterFollow === 'function') {
+              await withTimeout(
+                Promise.resolve(sock.newsletterFollow(rule.jid)),
+                3000,
+                'newsletterFollow poll timeout'
+              ).catch(() => {});
+            }
+            if (typeof sock.subscribeNewsletterUpdates === 'function') {
+              void withTimeout(
+                Promise.resolve(sock.subscribeNewsletterUpdates(rule.jid)),
+                2500,
+                'subscribeNewsletterUpdates timeout'
+              ).catch(() => {});
+            }
           }
 
           const res = await withTimeout(
@@ -11865,18 +11870,21 @@ class WhatsAppService {
           const fetchedIds = extractNewsletterServerIds(res);
 
           let prevSeen = this.channelAutoReactLastSeenPostId.get(rule.jid);
-          // If the channel was freshly added in the last 5 minutes with a seeded baseline, honor it immediately
+          // Honor persisted baselineServerId across restarts so posts arriving right after `set`/`on` or restart
+          // are never treated as historical (findNewChannelPostServerIds safely caps catch-up at 3 newest posts).
           if (
             prevSeen === undefined &&
             typeof rule.baselineServerId === 'number' &&
-            rule.baselineServerId >= 0 &&
-            now - Number(rule.addedAt || 0) <= 5 * 60_000
+            Number.isFinite(rule.baselineServerId) &&
+            rule.baselineServerId >= 0
           ) {
             prevSeen = rule.baselineServerId;
           }
 
           const diff = findNewChannelPostServerIds(fetchedIds, prevSeen, 3);
-          this.channelAutoReactLastSeenPostId.set(rule.jid, diff.nextBaseline);
+          if (fetchedIds.length > 0 || prevSeen === undefined) {
+            this.channelAutoReactLastSeenPostId.set(rule.jid, diff.nextBaseline);
+          }
 
           for (const newSid of diff.newServerIds) {
             if (this.isShuttingDown) break;
@@ -18472,6 +18480,13 @@ class WhatsAppService {
                 'auto-react channel follow timeout'
               );
               followedJids.add(rule.jid.toLowerCase());
+              if (typeof (targetSock as any)?.subscribeNewsletterUpdates === 'function') {
+                void withTimeout(
+                  Promise.resolve((targetSock as any).subscribeNewsletterUpdates(rule.jid)),
+                  2500,
+                  'auto-react channel subscribe timeout'
+                ).catch(() => {});
+              }
               await new Promise((r) => setTimeout(r, 300));
             } catch {
               // ignore already-following or transient errors

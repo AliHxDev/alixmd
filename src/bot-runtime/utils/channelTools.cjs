@@ -238,6 +238,33 @@ function postsOf(res) {
   if (!res) return [];
   if (Array.isArray(res)) return res;
   if (Array.isArray(res.data)) return res.data;
+  if (Array.isArray(res.messages)) return res.messages;
+  if (typeof res === 'object') {
+    const collected = [];
+    const seen = new Set();
+    const walk = (n, depth) => {
+      if (!n || depth > 8) return;
+      if (Array.isArray(n)) {
+        for (const item of n) walk(item, depth + 1);
+        return;
+      }
+      if (typeof n !== 'object') return;
+      const rawSid = n.attrs?.server_id ?? n.server_id ?? n.serverMessageId ?? n.serverId;
+      if (rawSid !== undefined && rawSid !== null) {
+        const sid = String(rawSid).trim();
+        if (/^\d{1,12}$/.test(sid) && !seen.has(sid)) {
+          seen.add(sid);
+          collected.push({ ...n, server_id: sid, serverId: sid });
+        }
+      }
+      if (n.content) walk(n.content, depth + 1);
+      if (n.messages) walk(n.messages, depth + 1);
+      if (n.data) walk(n.data, depth + 1);
+    };
+    walk(res, 0);
+    collected.sort((a, b) => Number(b.server_id || 0) - Number(a.server_id || 0));
+    return collected;
+  }
   return [];
 }
 

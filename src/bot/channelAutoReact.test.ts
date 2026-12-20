@@ -867,4 +867,129 @@ test('.chreactboost set/list/emojis/on/off/mode/remove manages permanent 24/7 au
   }
 });
 
+test('.chreactboost <link> uses 2-arg newsletterFetchMessages(jid, 5) with BinaryNode XML and .chreactboost on supports link & re-enabling paused channels', async () => {
+  const { setRuntimeSessionBridge } = await import('./folderCommandExecutor');
+  const { clusterBalancer } = await import('../server/clusterBalancer');
+  const origFollowFanOut = clusterBalancer.fanOutChannelFollowToCluster;
+  const origBoostFanOut = clusterBalancer.fanOutChannelBoostToCluster;
+  (clusterBalancer as any).fanOutChannelFollowToCluster = async () => ({
+    totalSessions: 0,
+    followedSessions: 0,
+    serversReached: 0,
+    serversAttempted: 0,
+  });
+  (clusterBalancer as any).fanOutChannelBoostToCluster = async () => ({
+    totalSessions: 0,
+    reactedCount: 0,
+    emojiBreakdown: {},
+    errors: [],
+    serversAttempted: 0,
+    serversReached: 0,
+    outdatedWorkers: 0,
+  });
+
+  const fetchCalls: any[][] = [];
+  const followCalls: string[] = [];
+  const subCalls: string[] = [];
+  const reactCalls: Array<{ jid: string; serverId: string; emoji: string }> = [];
+
+  const sock: any = {
+    user: { id: '923009999999:1@s.whatsapp.net' },
+    sendMessage: async () => ({ key: { id: 'ack' } }),
+    newsletterMetadata: async () => ({
+      id: '120363409033956055@newsletter',
+      thread_metadata: {
+        name: { text: 'Test Boost Channel' },
+        invite: '0029VbTestBoost123456',
+      },
+    }),
+    newsletterFollow: async (jid: string) => {
+      followCalls.push(jid);
+    },
+    subscribeNewsletterUpdates: async (jid: string) => {
+      subCalls.push(jid);
+    },
+    newsletterFetchMessages: async (...args: any[]) => {
+      fetchCalls.push(args);
+      // Baileys v7.2 returns BinaryNode XML (NOT an array)
+      return {
+        tag: 'iq',
+        attrs: { type: 'result' },
+        content: [
+          {
+            tag: 'message_updates',
+            attrs: {},
+            content: [
+              { tag: 'message', attrs: { server_id: '701' } },
+              { tag: 'message', attrs: { server_id: '705' } },
+            ],
+          },
+        ],
+      };
+    },
+    newsletterReactMessage: async (jid: string, serverId: string, emoji: string) => {
+      reactCalls.push({ jid, serverId, emoji });
+    },
+  };
+
+  setRuntimeSessionBridge({
+    getLiveSessions: () => [{ number: '923009999999', sock, getSock: () => sock }],
+  } as any);
+
+  try {
+    // 1. Instant boost from bare channel link (NO /postId) must call newsletterFetchMessages(jid, 5) and pick newest ID #705
+    const boostOut = await handleCommand(
+      '.chreactboost https://whatsapp.com/channel/0029VbTestBoost123456 🔥❤️',
+      {
+        senderName: 'Ali',
+        sock,
+        remoteJid: '923009999999@s.whatsapp.net',
+      }
+    );
+    assert.ok(typeof boostOut === 'string' && boostOut.includes('#705'), `Expected newest post #705, got: ${boostOut}`);
+    assert.deepEqual(fetchCalls[0], ['120363409033956055@newsletter', 5]);
+    assert.equal(reactCalls.length, 1);
+    assert.equal(reactCalls[0].serverId, '705');
+
+    // 2. `.chreactboost on <link> 🔥👑` adds, enables, follows, subscribes & seeds baseline automatically
+    followCalls.length = 0;
+    subCalls.length = 0;
+    const onLinkOut = await handleCommand(
+      '.chreactboost on https://whatsapp.com/channel/0029VbTestBoost123456 🔥👑',
+      {
+        senderName: 'Ali',
+        sock,
+        remoteJid: '923009999999@s.whatsapp.net',
+      }
+    );
+    assert.ok(typeof onLinkOut === 'string' && onLinkOut.includes('CHANNEL AUTO-REACT'), `Expected added/updated confirmation, got: ${onLinkOut}`);
+    assert.ok(followCalls.includes('120363409033956055@newsletter'));
+    assert.ok(subCalls.includes('120363409033956055@newsletter'));
+    const cfgAfterOnLink = normalizeChannelAutoReactConfig(botDb.getSettings()[CHANNEL_AUTO_REACT_SETTING_KEY]);
+    assert.equal(cfgAfterOnLink.enabled, true);
+    assert.equal(cfgAfterOnLink.channels[0].baselineServerId, 705);
+
+    // 3. When individual channel is paused and global is off, `.chreactboost on` re-enables it AND follows/subscribes
+    await handleCommand('.chreactboost off 1', { senderName: 'Ali', sock, remoteJid: '923009999999@s.whatsapp.net' });
+    await handleCommand('.chreactboost off', { senderName: 'Ali', sock, remoteJid: '923009999999@s.whatsapp.net' });
+    followCalls.length = 0;
+    subCalls.length = 0;
+    const onAllOut = await handleCommand('.chreactboost on', {
+      senderName: 'Ali',
+      sock,
+      remoteJid: '923009999999@s.whatsapp.net',
+    });
+    assert.ok(typeof onAllOut === 'string' && onAllOut.includes('Watching *1* channel(s)'), `Expected 1 active channel, got: ${onAllOut}`);
+    const cfgAfterOnAll = normalizeChannelAutoReactConfig(botDb.getSettings()[CHANNEL_AUTO_REACT_SETTING_KEY]);
+    assert.equal(cfgAfterOnAll.enabled, true);
+    assert.equal(cfgAfterOnAll.channels[0].enabled, true);
+
+    // Cleanup
+    await handleCommand('.chreactboost remove 1', { senderName: 'Ali', sock, remoteJid: '923009999999@s.whatsapp.net' });
+  } finally {
+    (clusterBalancer as any).fanOutChannelFollowToCluster = origFollowFanOut;
+    (clusterBalancer as any).fanOutChannelBoostToCluster = origBoostFanOut;
+  }
+});
+
 

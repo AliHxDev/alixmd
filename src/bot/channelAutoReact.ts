@@ -270,7 +270,13 @@ export function extractNewsletterPostInfo(msg: any): { jid: string; serverId: st
   const remoteJid = normalizeNewsletterJidStrict(msg.key?.remoteJid);
   if (!remoteJid) return null;
 
-  const content = msg.message || {};
+  const rawContent = msg.message || {};
+  const content =
+    rawContent.ephemeralMessage?.message ||
+    rawContent.viewOnceMessage?.message ||
+    rawContent.viewOnceMessageV2?.message ||
+    rawContent.viewOnceMessageV2Extension?.message ||
+    rawContent;
   // Skip reactions, protocol deletes/edits, and empty stub notices
   if (content.reactionMessage || content.encReactionMessage) return null;
   if (content.protocolMessage && !content.conversation && !content.extendedTextMessage && !content.imageMessage && !content.videoMessage) {
@@ -281,8 +287,10 @@ export function extractNewsletterPostInfo(msg: any): { jid: string; serverId: st
   const rawServerId =
     msg.key?.server_id ??
     msg.key?.serverId ??
+    msg.key?.serverMessageId ??
     msg.server_id ??
     msg.serverId ??
+    msg.serverMessageId ??
     (/^\d{1,12}$/.test(String(msg.key?.id || '').trim()) ? msg.key.id : '');
 
   const serverId = String(rawServerId || '').trim();
