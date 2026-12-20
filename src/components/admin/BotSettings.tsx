@@ -30,6 +30,7 @@ import { sanitizePairingCode, normalizePairingCodeDraft, formatPairingCode, pars
 import { apiFetch, resolveApiUrl } from '../../config/backendUrl';
 import { HerokuWorkersCard } from './HerokuWorkersCard.tsx';
 import { SupabaseConfigCard } from './SupabaseConfigCard.tsx';
+import { SessionMigrationCard } from './SessionMigrationCard.tsx';
 
 interface BotSettingsProps {
   onSaveSetting: (key: string, value: string) => Promise<void>;
@@ -430,6 +431,13 @@ export const BotSettings: React.FC<BotSettingsProps> = ({
       )}
 
       <SupabaseConfigCard token={token} onConfigured={onRefresh} />
+
+      <SessionMigrationCard
+        token={token}
+        onNotify={(type, text) =>
+          setStatusMessage({ type: type === 'error' ? 'error' : 'success', text })
+        }
+      />
 
       <form onSubmit={handleSaveAll} noValidate className="space-y-6">
         {/* Section 1: Identity & Triggers */}

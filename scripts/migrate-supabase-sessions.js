@@ -908,6 +908,10 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (
+  process.argv[1] &&
+  path.basename(process.argv[1]) === 'migrate-supabase-sessions.js' &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
+) {
   void main();
 }
