@@ -2008,6 +2008,7 @@ test('Baileys fast initial pre-key upload, non-blocking CB:success, bounded resy
     chatsSrc.includes("}, 'resync-app-state');") || chatsSrc.includes('appStatePatchMutex.mutex(name,')
   );
   assert.ok(fs.readFileSync(historyPath, 'utf-8').includes('__ALIX_SAFE_HISTORY_SYNC__'));
+  assert.ok(fs.readFileSync(recvPath, 'utf-8').includes('authState.creds.me?.id'));
 });
 
 test('shouldBypassAndroidOnPairingRetry switches retrying Simple WhatsApp phones to Chrome Web while leaving Business and fresh attempts untouched', () => {
@@ -2048,11 +2049,30 @@ test('shouldBypassAndroidOnPairingRetry switches retrying Simple WhatsApp phones
     }),
     'smb_android'
   );
+  // WhatsApp Business (smb_android) DOES switch to Chrome Web after its own recent failure
+  assert.equal(
+    shouldBypassAndroidOnPairingRetry({
+      requestedMode: 'smb_android',
+      lastSmbPairFailureAt: now - 20_000,
+      now,
+    }),
+    'chrome'
+  );
+  // Expired Business failure restores SMB_ANDROID on a fresh attempt
+  assert.equal(
+    shouldBypassAndroidOnPairingRetry({
+      requestedMode: 'smb_android',
+      lastSmbPairFailureAt: now - 6 * 60 * 1000,
+      now,
+    }),
+    'smb_android'
+  );
   // Chrome stays Chrome
   assert.equal(
     shouldBypassAndroidOnPairingRetry({
       requestedMode: 'chrome',
       lastAndroidPairFailureAt: now - 5_000,
+      lastSmbPairFailureAt: now - 5_000,
       now,
     }),
     'chrome'

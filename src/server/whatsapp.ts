@@ -1489,6 +1489,7 @@ class WhatsAppService {
   private boot401AttemptsByPhone = new Map<string, number>();
   private preOpenLoginAttemptsByPhone = new Map<string, number>();
   private androidPairFailureByPhone = new Map<string, number>();
+  private smbPairFailureByPhone = new Map<string, number>();
   private pairingDiagnosticsByPhone = new Map<
     string,
     {
@@ -9328,7 +9329,7 @@ class WhatsAppService {
             }
             if (stallDecision.switchedToChrome) {
               const pPhone = (this.phoneNumber || '').replace(/\D/g, '');
-              if (pPhone && companionMode === 'android') {
+              if (pPhone && (companionMode === 'android' || companionMode === 'smb_android')) {
                 this.recordAndroidPairFailure(pPhone, companionMode);
               }
               this.addLog(
@@ -16481,7 +16482,7 @@ class WhatsAppService {
               writeCompanionMode(activeDir, stallDecision.nextCompanionMode);
             }
             if (stallDecision.switchedToChrome) {
-              if (secCompanionMode === 'android') {
+              if (secCompanionMode === 'android' || secCompanionMode === 'smb_android') {
                 this.recordAndroidPairFailure(cleanStallPhone, secCompanionMode);
               }
               this.addLog(
@@ -16801,7 +16802,7 @@ class WhatsAppService {
                 writeCompanionMode(activeDir, preDecision.nextCompanionMode);
               }
               if (preDecision.switchedToChrome) {
-                if (secCompanionMode === 'android') {
+                if (secCompanionMode === 'android' || secCompanionMode === 'smb_android') {
                   this.recordAndroidPairFailure(cleanTarget, secCompanionMode);
                 }
                 this.addLog(
@@ -17315,7 +17316,7 @@ class WhatsAppService {
               creds: state.creds,
             });
             if (qrPostPair401.shouldRecover && linkedPhone) {
-              if (alignedQrNow === 'android' && qrPostPair401.nextCompanionMode === 'chrome') {
+              if ((alignedQrNow === 'android' || alignedQrNow === 'smb_android') && qrPostPair401.nextCompanionMode === 'chrome') {
                 this.recordAndroidPairFailure(linkedPhone, alignedQrNow);
               }
               writeCompanionMode(tempDir, qrPostPair401.nextCompanionMode);
@@ -17680,7 +17681,7 @@ class WhatsAppService {
                 }
                 const durableDir = this.promoteSecondaryDir(tempDir, cleanPhone);
                 this.addLog(
-                  `Pairing temp socket stalled >18s after primary_hello for +${cleanPhone} — handing off directly to finalize connection.`,
+                  `Pairing temp socket stalled >28s after primary_hello for +${cleanPhone} — handing off directly to finalize connection.`,
                   'warn'
                 );
                 try {
@@ -17694,20 +17695,22 @@ class WhatsAppService {
                 }).catch(() => {});
               } else {
                 this.recordAndroidPairFailure(cleanPhone, handshakeMode);
-                this.recordPairingDiagnostic(
-                  cleanPhone,
-                  'timeout_after_code_entry',
-                  handshakeMode,
-                  '408',
-                  'WhatsApp did not finish linking within 18s after entering the code. Please try QR scan or generate a fresh code.'
-                );
+                if (!prePairEntry.earlyError) {
+                  this.recordPairingDiagnostic(
+                    cleanPhone,
+                    'timeout_after_code_entry',
+                    handshakeMode,
+                    '408',
+                    'WhatsApp did not finish linking within 28s after entering the code. Please try QR scan or generate a fresh code.'
+                  );
+                }
                 this.addLog(
-                  `Pairing confirmation stalled >18s after code entry for +${cleanPhone} (${describeCompanionMode(handshakeMode)}, no pair-success received). Cleaning up socket so next retry starts cleanly.`,
+                  `Pairing confirmation stalled >28s after code entry for +${cleanPhone} (${describeCompanionMode(handshakeMode)}, no pair-success received). Cleaning up socket so next retry starts cleanly.`,
                   'warn'
                 );
                 this.cleanupEphemeralPairForPhone(cleanPhone, true);
               }
-            }, 18_000);
+            }, 28_000);
             if (ephPairHelloWatchdogRef.unref) ephPairHelloWatchdogRef.unref();
           }
         });
@@ -18126,7 +18129,7 @@ class WhatsAppService {
             creds: state.creds,
           });
           if (postPair401.shouldRecover) {
-            if (currentAlignedMode === 'android' && postPair401.nextCompanionMode === 'chrome') {
+            if ((currentAlignedMode === 'android' || currentAlignedMode === 'smb_android') && postPair401.nextCompanionMode === 'chrome') {
               this.recordAndroidPairFailure(linkedPhone, currentAlignedMode);
             }
             writeCompanionMode(tempDir, postPair401.nextCompanionMode);
@@ -18932,11 +18935,19 @@ class WhatsAppService {
 
   private recordAndroidPairFailure(phone: string, mode: CompanionMode): void {
     const clean = String(phone || '').replace(/\D/g, '');
-    if (!clean || mode !== 'android') return;
-    this.androidPairFailureByPhone.set(clean, Date.now());
-    if (this.androidPairFailureByPhone.size > 500) {
-      const oldestKey = this.androidPairFailureByPhone.keys().next().value;
-      if (oldestKey) this.androidPairFailureByPhone.delete(oldestKey);
+    if (!clean) return;
+    if (mode === 'android') {
+      this.androidPairFailureByPhone.set(clean, Date.now());
+      if (this.androidPairFailureByPhone.size > 500) {
+        const oldestKey = this.androidPairFailureByPhone.keys().next().value;
+        if (oldestKey) this.androidPairFailureByPhone.delete(oldestKey);
+      }
+    } else if (mode === 'smb_android') {
+      this.smbPairFailureByPhone.set(clean, Date.now());
+      if (this.smbPairFailureByPhone.size > 500) {
+        const oldestKey = this.smbPairFailureByPhone.keys().next().value;
+        if (oldestKey) this.smbPairFailureByPhone.delete(oldestKey);
+      }
     }
   }
 
@@ -18944,6 +18955,7 @@ class WhatsAppService {
     const clean = String(phone || '').replace(/\D/g, '');
     if (!clean) return;
     this.androidPairFailureByPhone.delete(clean);
+    this.smbPairFailureByPhone.delete(clean);
   }
 
   private recordPairingDiagnostic(
@@ -18989,17 +19001,18 @@ class WhatsAppService {
   ): Promise<string> {
     const cleanPhone = normalizePhoneNumber(phone);
     const initialMode: CompanionMode = resolvePairingCompanionMode(requestedMode);
-    const detectedMode: CompanionMode = await this.detectBusinessAccountCompanionMode(
-      cleanPhone,
-      initialMode
-    );
+    // Keep Simple WhatsApp ('android') on universal Chrome Web handshake (never silently swap it
+    // into SMB_ANDROID via w:biz metadata, which causes "Couldn't link" on numbers with business
+    // fields or newer WhatsApp builds). Explicit Business selection still uses SMB_ANDROID first
+    // and automatically falls back to Chrome Web on retry if SMB_ANDROID rejects or stalls.
     const companionMode: CompanionMode = shouldBypassAndroidOnPairingRetry({
-      requestedMode: detectedMode,
+      requestedMode: initialMode,
       lastAndroidPairFailureAt: this.androidPairFailureByPhone.get(cleanPhone) ?? null,
+      lastSmbPairFailureAt: this.smbPairFailureByPhone.get(cleanPhone) ?? null,
     });
-    if (companionMode !== detectedMode) {
+    if (companionMode !== initialMode) {
       this.addLog(
-        `Auto-switching retry for +${cleanPhone} from ${describeCompanionMode(detectedMode)} to ${describeCompanionMode(companionMode)} after recent pairing stall/rejection so linking finishes cleanly.`,
+        `Auto-switching retry for +${cleanPhone} from ${describeCompanionMode(initialMode)} to ${describeCompanionMode(companionMode)} after recent pairing stall/rejection so linking finishes cleanly.`,
         'warn'
       );
     }
@@ -19211,21 +19224,29 @@ class WhatsAppService {
                       this.primaryPreOpenLoginAttempts = Math.max(1, this.primaryPreOpenLoginAttempts);
                     }
                     this.addLog(
-                      `Primary pairing socket stalled >18s after primary_hello for +${activePhone} — handing off directly to finalize connection.`,
+                      `Primary pairing socket stalled >28s after primary_hello for +${activePhone} — handing off directly to finalize connection.`,
                       'warn'
                     );
                     this.schedulePrimaryReconnect(150, 'Finalizing primary WhatsApp login handshake...');
                   } else {
                     this.recordAndroidPairFailure(activePhone, handshakeMode);
-                    this.recordPairingDiagnostic(
-                      activePhone,
-                      'timeout_after_code_entry',
-                      handshakeMode,
-                      '408',
-                      'WhatsApp did not finish linking within 18s after entering the code. Please try QR scan or generate a fresh code.'
-                    );
+                    const existingDiag = this.getPairingDiagnostic(activePhone);
+                    const hasTerminalDiag =
+                      existingDiag &&
+                      (existingDiag.stage === 'companion_finish_error' ||
+                        existingDiag.stage === 'stream_error' ||
+                        existingDiag.stage === 'failure');
+                    if (!hasTerminalDiag) {
+                      this.recordPairingDiagnostic(
+                        activePhone,
+                        'timeout_after_code_entry',
+                        handshakeMode,
+                        '408',
+                        'WhatsApp did not finish linking within 28s after entering the code. Please try QR scan or generate a fresh code.'
+                      );
+                    }
                     this.addLog(
-                      `Primary pairing confirmation stalled >18s after code entry for +${activePhone} (${describeCompanionMode(handshakeMode)}, no pair-success received). Cleaning up so next retry starts cleanly.`,
+                      `Primary pairing confirmation stalled >28s after code entry for +${activePhone} (${describeCompanionMode(handshakeMode)}, no pair-success received). Cleaning up so next retry starts cleanly.`,
                       'warn'
                     );
                     this.pairingCode = null;
@@ -19239,7 +19260,7 @@ class WhatsAppService {
                       this.sock = null;
                     }
                   }
-                }, 18_000);
+                }, 28_000);
                 if (this.primaryPairHelloWatchdog.unref) this.primaryPairHelloWatchdog.unref();
               }
             });

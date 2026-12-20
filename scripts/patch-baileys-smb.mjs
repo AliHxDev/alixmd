@@ -1216,3 +1216,79 @@ if (fs.existsSync(historyPath)) {
     }
   }
 }
+
+// 16. Patch Baileys Socket/messages-recv.js sendMessageAck so pre-login notifications
+//     (before creds.me is populated) do not throw TypeError reading authState.creds.me.id.
+if (fs.existsSync(messagesRecvPath)) {
+  let recvAckSrc = fs.readFileSync(messagesRecvPath, 'utf-8');
+  if (recvAckSrc.includes('__ALIX_SAFE_SEND_ACK__') || recvAckSrc.includes('authState.creds.me?.id')) {
+    console.log('[patch-baileys-smb] Baileys safe sendMessageAck optional-chaining patch already applied.');
+  } else {
+    const oldAckLine = `    const sendMessageAck = async (node, errorCode) => {
+        const stanza = buildAckStanza(node, errorCode, authState.creds.me.id);`;
+    const newAckLine = `    const sendMessageAck = async (node, errorCode) => {
+        // __ALIX_SAFE_SEND_ACK__
+        const stanza = buildAckStanza(node, errorCode, authState.creds.me?.id);`;
+    if (recvAckSrc.includes(oldAckLine)) {
+      recvAckSrc = recvAckSrc.replace(oldAckLine, newAckLine);
+      fs.writeFileSync(messagesRecvPath, recvAckSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys safe sendMessageAck (creds.me?.id) patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected messages-recv.js sendMessageAck pattern not found; skipping.');
+    }
+  }
+}
+
+// 17. Patch Baileys Socket/socket.js to acknowledge `CB:notification,type:companion_reg_refresh`
+//     (sent by WhatsApp during modern linking handshakes; missing in Baileys 7.0.1).
+if (fs.existsSync(socketPath)) {
+  let socketRefreshSrc = fs.readFileSync(socketPath, 'utf-8');
+  if (socketRefreshSrc.includes('CB:notification,type:companion_reg_refresh')) {
+    console.log('[patch-baileys-smb] Baileys companion_reg_refresh handler already present.');
+  } else {
+    const oldPairSuccessTail = `            await sendNode(reply);
+            void sendUnifiedSession();
+        }
+        catch (error) {
+            logger.info({ trace: error.stack }, 'error in pairing');
+            void end(error);
+        }
+    });`;
+    const newPairSuccessTail = `            await sendNode(reply);
+            void sendUnifiedSession();
+        }
+        catch (error) {
+            logger.info({ trace: error.stack }, 'error in pairing');
+            void end(error);
+        }
+    });
+    // __ALIX_COMPANION_REG_REFRESH__
+    ws.on('CB:notification,type:companion_reg_refresh', async (node) => {
+        try {
+            if (node?.attrs?.id) {
+                await sendNode({
+                    tag: 'ack',
+                    attrs: {
+                        id: node.attrs.id,
+                        to: node.attrs.from || S_WHATSAPP_NET,
+                        class: 'notification',
+                        type: 'companion_reg_refresh'
+                    }
+                });
+            }
+            logger.debug({ id: node?.attrs?.id }, 'acknowledged companion_reg_refresh notification');
+        }
+        catch (err) {
+            logger.warn({ err }, 'failed to acknowledge companion_reg_refresh notification');
+        }
+    });`;
+    if (socketRefreshSrc.includes(oldPairSuccessTail)) {
+      socketRefreshSrc = socketRefreshSrc.replace(oldPairSuccessTail, newPairSuccessTail);
+      fs.writeFileSync(socketPath, socketRefreshSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys companion_reg_refresh notification ack patch.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected socket.js pair-success anchor not found; skipping.');
+    }
+  }
+}
+

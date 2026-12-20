@@ -2486,21 +2486,27 @@ export function shouldRecoverPostPair401OnTempSocket(params: {
 }
 
 /**
- * Automatically switches a retrying Personal/Simple WhatsApp (`android`) pairing code
- * attempt to canonical Chrome Web (`chrome`) when the same phone number recently hit a
- * pre-`pair-success` stall or rejection on `Platform.ANDROID`. Leaves WhatsApp Business
- * (`smb_android`) and fresh numbers untouched so native `.vv` works whenever supported.
+ * Automatically switches a retrying Personal/Simple WhatsApp (`android`) or Business
+ * (`smb_android`) pairing code attempt to canonical Chrome Web (`chrome`) when the same
+ * phone number recently hit a stall or rejection on that exact identity. Keeps Personal
+ * and Business failure caches isolated so a Simple failure never downgrades an untested
+ * Business attempt.
  */
 export function shouldBypassAndroidOnPairingRetry(params: {
   requestedMode: PairingCompanionIdentity;
   lastAndroidPairFailureAt?: number | null;
+  lastSmbPairFailureAt?: number | null;
   now?: number;
   ttlMs?: number;
 }): PairingCompanionIdentity {
-  if (params.requestedMode !== 'android') {
+  if (params.requestedMode !== 'android' && params.requestedMode !== 'smb_android') {
     return params.requestedMode;
   }
-  const failedAt = Number(params.lastAndroidPairFailureAt || 0);
+  const failedAt = Number(
+    params.requestedMode === 'smb_android'
+      ? params.lastSmbPairFailureAt || 0
+      : params.lastAndroidPairFailureAt || 0
+  );
   if (!Number.isFinite(failedAt) || failedAt <= 0) {
     return params.requestedMode;
   }
