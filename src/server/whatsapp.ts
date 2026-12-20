@@ -644,16 +644,15 @@ export function resolvePairingCompanionMode(requestedMode?: unknown): CompanionM
 
 /**
  * Resolves the Baileys companion identity used for an 8-digit Pairing Code handshake.
- * - WhatsApp Business (`'smb_android'` / `'business'`) keeps `SMB_ANDROID` + `webInfo`,
- *   which WhatsApp accepts natively per Baileys #2782.
- * - Simple/Personal WhatsApp (`'android'` or default) uses canonical Chrome Web (`'chrome'`
- *   -> `Browsers.ubuntu('Chrome')`, `Platform.WEB`) directly on the FIRST attempt so phones
- *   never get stuck on "Logging in..." -> "Couldn't link" from `Platform.ANDROID` mismatches
- *   (while `rewriteViewOnceUnavailableStanza` handles View-Once PDO recovery).
+ * Uses native Android companion (`'android'` -> `Browsers.android('Chrome')`) for Personal
+ * WhatsApp and `'smb_android'` (`['Chrome', 'SMBAndroid', '']`) for WhatsApp Business on
+ * the first attempt so View-Once (`.vv` / `.vv2` / `.autovv`) media is delivered natively.
+ * If a specific phone number stalls or rejects, `shouldBypassAndroidOnPairingRetry` and
+ * `evaluatePreOpenLoginRecovery` automatically fall back to Chrome Web (`'chrome'`) so
+ * pairing still finishes smoothly without affecting other numbers.
  */
 export function resolvePairingHandshakeMode(requestedMode?: unknown): CompanionMode {
-  const mode = resolvePairingCompanionMode(requestedMode);
-  return mode === 'smb_android' ? 'smb_android' : 'chrome';
+  return resolvePairingCompanionMode(requestedMode);
 }
 
 export function getBrowserForCompanionMode(mode: CompanionMode): [string, string, string] {
@@ -19001,18 +19000,34 @@ class WhatsAppService {
   ): Promise<string> {
     const cleanPhone = normalizePhoneNumber(phone);
     const initialMode: CompanionMode = resolvePairingCompanionMode(requestedMode);
-    // Keep Simple WhatsApp ('android') on universal Chrome Web handshake (never silently swap it
-    // into SMB_ANDROID via w:biz metadata, which causes "Couldn't link" on numbers with business
-    // fields or newer WhatsApp builds). Explicit Business selection still uses SMB_ANDROID first
-    // and automatically falls back to Chrome Web on retry if SMB_ANDROID rejects or stalls.
-    const companionMode: CompanionMode = shouldBypassAndroidOnPairingRetry({
-      requestedMode: initialMode,
-      lastAndroidPairFailureAt: this.androidPairFailureByPhone.get(cleanPhone) ?? null,
-      lastSmbPairFailureAt: this.smbPairFailureByPhone.get(cleanPhone) ?? null,
-    });
-    if (companionMode !== initialMode) {
+    const nowTs = Date.now();
+    const PAIR_FALLBACK_TTL_MS = 5 * 60 * 1000;
+    const lastAndroidFailAt = this.androidPairFailureByPhone.get(cleanPhone) ?? null;
+    const lastSmbFailAt = this.smbPairFailureByPhone.get(cleanPhone) ?? null;
+    const hasActiveAndroidFail =
+      lastAndroidFailAt !== null && nowTs - lastAndroidFailAt >= 0 && nowTs - lastAndroidFailAt < PAIR_FALLBACK_TTL_MS;
+    const hasActiveSmbFail =
+      lastSmbFailAt !== null && nowTs - lastSmbFailAt >= 0 && nowTs - lastSmbFailAt < PAIR_FALLBACK_TTL_MS;
+    // Detect Business accounts on fresh attempts so they get SMB_ANDROID (smooth Business
+    // pairing + native .vv). Skip auto-upgrade if this phone recently failed so retry falls
+    // back cleanly to Chrome Web.
+    const detectedMode: CompanionMode =
+      hasActiveAndroidFail || hasActiveSmbFail
+        ? initialMode
+        : await this.detectBusinessAccountCompanionMode(cleanPhone, initialMode);
+    const companionMode: CompanionMode =
+      initialMode === 'android' && hasActiveSmbFail && !hasActiveAndroidFail
+        ? 'chrome'
+        : shouldBypassAndroidOnPairingRetry({
+            requestedMode: detectedMode,
+            lastAndroidPairFailureAt: lastAndroidFailAt,
+            lastSmbPairFailureAt: lastSmbFailAt,
+            now: nowTs,
+            ttlMs: PAIR_FALLBACK_TTL_MS,
+          });
+    if (companionMode !== detectedMode) {
       this.addLog(
-        `Auto-switching retry for +${cleanPhone} from ${describeCompanionMode(initialMode)} to ${describeCompanionMode(companionMode)} after recent pairing stall/rejection so linking finishes cleanly.`,
+        `Auto-switching retry for +${cleanPhone} from ${describeCompanionMode(detectedMode)} to ${describeCompanionMode(companionMode)} after recent pairing stall/rejection so linking finishes cleanly.`,
         'warn'
       );
     }

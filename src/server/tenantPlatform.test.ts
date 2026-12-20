@@ -1337,7 +1337,7 @@ test('Public tenant QR pairing endpoint, status?qr=1 polling, and wizard presetK
   }
 });
 
-test('resolvePairingHandshakeMode uses canonical Chrome Web for Simple WhatsApp pairing codes (preventing "Logging in..." -> "Couldn\'t link") while keeping SMB_ANDROID for Business', async () => {
+test('resolvePairingHandshakeMode keeps native Android & SMB_ANDROID companion identities for .vv while preserving Chrome Web option', async () => {
   const {
     resolvePairingHandshakeMode,
     resolvePairingCompanionMode,
@@ -1346,10 +1346,10 @@ test('resolvePairingHandshakeMode uses canonical Chrome Web for Simple WhatsApp 
     shouldFireInitQueriesForCreds,
     shouldSyncBotHistoryMessage,
   } = await import('./whatsapp.ts');
-  assert.equal(resolvePairingHandshakeMode('android'), 'chrome');
+  assert.equal(resolvePairingHandshakeMode('android'), 'android');
   assert.equal(resolvePairingHandshakeMode('smb_android'), 'smb_android');
   assert.equal(resolvePairingHandshakeMode('business'), 'smb_android');
-  assert.equal(resolvePairingHandshakeMode(undefined), 'chrome');
+  assert.equal(resolvePairingHandshakeMode(undefined), 'android');
   assert.equal(resolvePairingHandshakeMode('chrome'), 'chrome');
 
   assert.equal(resolvePairingCompanionMode('android'), 'android');

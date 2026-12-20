@@ -717,6 +717,9 @@ async function startServer() {
 
   httpServer.on('error', (err: any) => {
     console.error('[MR ALI MD] HTTP server socket error:', err?.message || err);
+    if (err?.code === 'EADDRINUSE') {
+      process.exit(1);
+    }
   });
 
   // Prevent Heroku router (55s) / AWS ALB (60s) premature connection resets (random 502/503s)
@@ -769,6 +772,12 @@ async function startServer() {
   const handleShutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    const shutdownDeadlineMs = isHerokuProd ? 20_000 : 2_500;
+    const forceExitTimer = setTimeout(() => {
+      process.exit(0);
+    }, shutdownDeadlineMs);
+    if (typeof forceExitTimer.unref === 'function') forceExitTimer.unref();
+
     console.log(`[MR ALI MD] Received ${signal}. Flushing sessions & closing sockets cleanly...`);
     try {
       await Promise.allSettled([
@@ -790,9 +799,10 @@ async function startServer() {
         (httpServer as any).closeAllConnections();
       }
       httpServer.close(() => {
+        clearTimeout(forceExitTimer);
         process.exit(0);
       });
-      setTimeout(() => process.exit(0), 1500).unref();
+      setTimeout(() => process.exit(0), 1000).unref();
     } catch {
       process.exit(0);
     }
