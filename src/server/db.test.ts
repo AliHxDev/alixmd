@@ -1376,6 +1376,96 @@ test('Command and category deletion tombstones survive stale remote restores acr
   }
 });
 
+test('restoreSettingsSnapshot with allowUntimestampedOverwrite=false preserves saved maintenance mode and settings against untimestamped or older snapshots', () => {
+  const dbPath = path.join(os.tmpdir(), `ali-md-maint-ts-guard-${Date.now()}.sqlite`);
+  const db = new BotDatabase(dbPath);
+  try {
+    const savedTs = 1750000005000;
+    db.restoreSettingsSnapshot(
+      {
+        maintenance_website_enabled: 'true',
+        maintenance_creator_enabled: 'true',
+        maintenance_message: 'Upgrading servers',
+        maintenance_eta: '20 min',
+        maintenance_updated_at: String(savedTs),
+        bot_name: 'SavedBot',
+      },
+      {
+        settingTimestamps: {
+          maintenance_website_enabled: savedTs,
+          maintenance_creator_enabled: savedTs,
+          maintenance_message: savedTs,
+          maintenance_eta: savedTs,
+          maintenance_updated_at: savedTs,
+          bot_name: savedTs,
+        },
+        allowUntimestampedOverwrite: false,
+      }
+    );
 
+    // 1. Untimestamped stale Supabase snapshot must NOT reset saved settings or maintenance mode
+    db.restoreSettingsSnapshot(
+      {
+        maintenance_website_enabled: 'false',
+        maintenance_creator_enabled: 'false',
+        maintenance_message: '',
+        maintenance_eta: '',
+        bot_name: 'DefaultBot',
+        prefix: '!',
+      },
+      {
+        allowUntimestampedOverwrite: false,
+      }
+    );
 
+    assert.equal(db.getSetting('maintenance_website_enabled'), 'true');
+    assert.equal(db.getSetting('maintenance_creator_enabled'), 'true');
+    assert.equal(db.getSetting('maintenance_message'), 'Upgrading servers');
+    assert.equal(db.getSetting('maintenance_eta'), '20 min');
+    assert.equal(db.getSetting('bot_name'), 'SavedBot');
+    // Unset default key without a genuine saved timestamp (> 1) still restores
+    assert.equal(db.getSetting('prefix'), '!');
+
+    // 2. Older timestamped snapshot must NOT overwrite newer saved values
+    const olderTs = savedTs - 10_000;
+    db.restoreSettingsSnapshot(
+      {
+        maintenance_website_enabled: 'false',
+        bot_name: 'OlderBot',
+      },
+      {
+        settingTimestamps: {
+          maintenance_website_enabled: olderTs,
+          bot_name: olderTs,
+        },
+        allowUntimestampedOverwrite: false,
+      }
+    );
+    assert.equal(db.getSetting('maintenance_website_enabled'), 'true');
+    assert.equal(db.getSetting('bot_name'), 'SavedBot');
+
+    // 3. Strictly newer timestamped snapshot MUST apply
+    const newerTs = savedTs + 10_000;
+    db.restoreSettingsSnapshot(
+      {
+        maintenance_website_enabled: 'false',
+        bot_name: 'NewerBot',
+      },
+      {
+        settingTimestamps: {
+          maintenance_website_enabled: newerTs,
+          bot_name: newerTs,
+        },
+        allowUntimestampedOverwrite: false,
+      }
+    );
+    assert.equal(db.getSetting('maintenance_website_enabled'), 'false');
+    assert.equal(db.getSetting('bot_name'), 'NewerBot');
+  } finally {
+    db.close();
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(`${dbPath}${suffix}`)) fs.unlinkSync(`${dbPath}${suffix}`);
+    }
+  }
+});
 

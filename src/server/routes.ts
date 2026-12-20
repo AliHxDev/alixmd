@@ -533,7 +533,13 @@ apiRouter.get('/ping', (_req: Request, res: Response) => {
   res.json(buildPublicHealthJson());
 });
 
-apiRouter.get('/maintenance/status', (_req: Request, res: Response) => {
+apiRouter.get('/maintenance/status', async (_req: Request, res: Response) => {
+  await whatsappService.waitForFastStateBootstrap(2500);
+  await whatsappService.ensureSupabaseStateHydrated({
+    includeServers: false,
+    includeSettings: true,
+    timeoutMs: 2500,
+  });
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
   res.json({
     success: true,
@@ -3863,8 +3869,14 @@ apiRouter.post('/admin/commands', requireAdminAuth, async (req: Request, res: Re
         `Saved .${cmd.name} directly to GitHub ${githubSync.repo}/${githubSync.relPath} (commit=${githubSync.commitSha || 'ok'})`,
         ip
       );
-    } else if (githubSync.error) {
-      botDb.logAudit('GITHUB_COMMAND_ERROR', `Failed to save .${cmd.name} to GitHub: ${githubSync.error}`, ip);
+    } else {
+      if (githubSync.error) {
+        botDb.logAudit('GITHUB_COMMAND_ERROR', `Failed to save .${cmd.name} to GitHub: ${githubSync.error}`, ip);
+      }
+      if (useGitHubOnly) {
+        whatsappService.markGitHubCommandSyncFailure(true);
+        await whatsappService.syncCommandsToSupabaseNow(6000, { forceSupabaseFallback: true });
+      }
     }
 
     // If user selected the option to notify connected numbers, send WhatsApp announcement into each user's private Self-DM
@@ -4005,8 +4017,14 @@ apiRouter.put('/admin/commands/:id', requireAdminAuth, async (req: Request, res:
         `Updated .${updated.name} in GitHub ${githubSync.repo}/${githubSync.relPath} (commit=${githubSync.commitSha || 'ok'})`,
         ip
       );
-    } else if (githubSync.error) {
-      botDb.logAudit('GITHUB_COMMAND_ERROR', `Failed to update .${updated.name} in GitHub: ${githubSync.error}`, ip);
+    } else {
+      if (githubSync.error) {
+        botDb.logAudit('GITHUB_COMMAND_ERROR', `Failed to update .${updated.name} in GitHub: ${githubSync.error}`, ip);
+      }
+      if (isGitHubCommandsSyncActive(botDb.getSettings(), process.env)) {
+        whatsappService.markGitHubCommandSyncFailure(true);
+        await whatsappService.syncCommandsToSupabaseNow(6000, { forceSupabaseFallback: true });
+      }
     }
 
     res.json({
@@ -4254,8 +4272,14 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
         `Saved overwritten .${updated.name} directly to GitHub ${githubSync.repo}/${githubSync.relPath} (commit=${githubSync.commitSha || 'ok'})`,
         ip
       );
-    } else if (githubSync.error) {
-      botDb.logAudit('GITHUB_COMMAND_ERROR', `Failed to save overwritten .${updated.name} to GitHub: ${githubSync.error}`, ip);
+    } else {
+      if (githubSync.error) {
+        botDb.logAudit('GITHUB_COMMAND_ERROR', `Failed to save overwritten .${updated.name} to GitHub: ${githubSync.error}`, ip);
+      }
+      if (isGitHubCommandsSyncActive(botDb.getSettings(), process.env)) {
+        whatsappService.markGitHubCommandSyncFailure(true);
+        await whatsappService.syncCommandsToSupabaseNow(6000, { forceSupabaseFallback: true });
+      }
     }
 
     let notificationResult: any = null;
@@ -4337,8 +4361,14 @@ apiRouter.post('/admin/commands/upload-js', requireAdminAuth, async (req: Reques
         `Saved .${cmd.name} directly to GitHub ${githubSync.repo}/${githubSync.relPath} (commit=${githubSync.commitSha || 'ok'})`,
         ip
       );
-    } else if (githubSync.error) {
-      botDb.logAudit('GITHUB_COMMAND_ERROR', `Failed to save .${cmd.name} to GitHub: ${githubSync.error}`, ip);
+    } else {
+      if (githubSync.error) {
+        botDb.logAudit('GITHUB_COMMAND_ERROR', `Failed to save .${cmd.name} to GitHub: ${githubSync.error}`, ip);
+      }
+      if (isGitHubCommandsSyncActive(botDb.getSettings(), process.env)) {
+        whatsappService.markGitHubCommandSyncFailure(true);
+        await whatsappService.syncCommandsToSupabaseNow(6000, { forceSupabaseFallback: true });
+      }
     }
 
     let notificationResult: any = null;
@@ -5088,6 +5118,7 @@ const handleAdminUpdateMaintenance = async (req: Request, res: Response) => {
     botDb.updateSetting(k, v);
   }
 
+  let cloudSynced = false;
   try {
     const curAll = botDb.getSettings();
     let ghOk = false;
@@ -5098,21 +5129,28 @@ const handleAdminUpdateMaintenance = async (req: Request, res: Response) => {
       }).catch(() => null);
       ghOk = Boolean(ghRes?.synced);
     }
-    if (!ghOk) {
-      await whatsappService.syncAdminStateToCloudVault(5000);
+    if (ghOk) {
+      cloudSynced = true;
+    } else {
+      cloudSynced = await whatsappService.syncAdminStateToCloudVault(7000, {
+        skipGitHubSettingsPush: true,
+      });
     }
     scheduleClusterPushSync();
   } catch {}
 
   botDb.logAudit(
     'UPDATE_MAINTENANCE_MODE',
-    `website=${nextState.websiteEnabled ? 'ON' : 'OFF'}, creator=${nextState.creatorEnabled ? 'ON' : 'OFF'}, eta="${nextState.eta || ''}"`,
+    `website=${nextState.websiteEnabled ? 'ON' : 'OFF'}, creator=${nextState.creatorEnabled ? 'ON' : 'OFF'}, eta="${nextState.eta || ''}", cloudSynced=${cloudSynced}`,
     ip
   );
 
   return res.json({
     success: true,
-    message: 'Maintenance mode settings saved and applied.',
+    cloudSynced,
+    message: cloudSynced
+      ? 'Maintenance mode settings saved and applied.'
+      : 'Saved locally — GitHub/Supabase sync failed, so this may reset on restart until sync succeeds.',
     data: buildPublicMaintenancePayload(nextState),
   });
 };
@@ -5261,7 +5299,9 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
       settingsCloudSynced = Boolean(ghRes?.synced);
     }
     if (!settingsCloudSynced) {
-      settingsCloudSynced = await whatsappService.syncAdminStateToCloudVault(7000);
+      settingsCloudSynced = await whatsappService.syncAdminStateToCloudVault(7000, {
+        skipGitHubSettingsPush: true,
+      });
     }
     scheduleClusterPushSync();
     botDb.logAudit('UPDATE_SETTINGS_BATCH', `Updated ${count} bot settings in batch`, ip);
@@ -5325,7 +5365,9 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
     settingsCloudSynced = Boolean(ghRes?.synced);
   }
   if (!settingsCloudSynced) {
-    settingsCloudSynced = await whatsappService.syncAdminStateToCloudVault(7000);
+    settingsCloudSynced = await whatsappService.syncAdminStateToCloudVault(7000, {
+      skipGitHubSettingsPush: true,
+    });
   }
   scheduleClusterPushSync();
   botDb.logAudit('UPDATE_SETTING', `Updated setting ${key} = ${finalValue}`, ip);

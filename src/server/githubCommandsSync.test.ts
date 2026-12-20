@@ -423,6 +423,7 @@ test('hydrateCommandsFromGitHubRepo supports env aliases, skips unchanged files 
     assert.equal(treeCalls, 1);
     assert.equal(res.scannedRemote, 4);
     assert.equal(res.skippedCount, 1);
+    assert.equal(res.localMatchedPaths.length, 1);
     assert.equal(res.hydratedCount, 2);
     assert.equal(res.failedCount, 1);
     assert.deepEqual(fetchedPaths.sort(), [

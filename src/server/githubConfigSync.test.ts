@@ -157,6 +157,31 @@ test('GitHub bot settings & Heroku servers push, skip unchanged writes, and pull
     assert.deepEqual(pulled.servers?.workers, [
       'https://aligillani-node2-4a2fa6aa2ec0.herokuapp.com',
     ]);
+
+    // Cold-boot dedup: clearing caches (like after a restart) must still skip commits
+    // when remote content hash already matches — prevents Heroku auto-deploy restart loops!
+    clearGitHubConfigSyncCaches();
+    const sCold = await pushBotSettingsToGitHub(
+      { bot_name: 'MR ALI MD', prefix: '.', github_commands_token: 'ghp_never' },
+      { bot_name: 99999, prefix: 99999 },
+      { env }
+    );
+    assert.equal(sCold.synced, true);
+    assert.equal(sCold.skipped, true);
+    assert.equal(putCount, 2, 'Cold-boot identical bot settings must not trigger a duplicate commit');
+
+    const hCold = await pushHerokuServersToGitHub(
+      {
+        workers: ['https://aligillani-node2-4a2fa6aa2ec0.herokuapp.com'],
+        strategy: 'least_loaded',
+        updatedAt: 99999,
+      },
+      {},
+      { env }
+    );
+    assert.equal(hCold.synced, true);
+    assert.equal(hCold.skipped, true);
+    assert.equal(putCount, 2, 'Cold-boot identical Heroku servers must not trigger a duplicate commit');
   } finally {
     globalThis.fetch = origFetch;
     clearGitHubConfigSyncCaches();

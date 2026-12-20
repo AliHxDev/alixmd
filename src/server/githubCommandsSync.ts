@@ -929,6 +929,7 @@ export interface GitHubCommandsHydrateResult {
   skippedCount: number;
   failedCount: number;
   hydratedFiles: GitHubHydratedCommandFile[];
+  localMatchedPaths: string[];
   error: string | null;
 }
 
@@ -957,6 +958,7 @@ export async function hydrateCommandsFromGitHubRepo(options?: {
       skippedCount: 0,
       failedCount: 0,
       hydratedFiles: [],
+      localMatchedPaths: [],
       error: null,
     };
   }
@@ -976,6 +978,7 @@ export async function hydrateCommandsFromGitHubRepo(options?: {
       skippedCount: 0,
       failedCount: 0,
       hydratedFiles: [],
+      localMatchedPaths: [],
       error: treeRes.error || 'Failed to inspect GitHub commands/ tree',
     };
   }
@@ -989,6 +992,7 @@ export async function hydrateCommandsFromGitHubRepo(options?: {
   let skippedCount = 0;
   let failedCount = 0;
   const hydratedFiles: GitHubHydratedCommandFile[] = [];
+  const localMatchedPaths: string[] = [];
   const toDownload: Array<{ relPath: string; remoteSha: string; existedLocally: boolean }> = [];
 
   for (const entry of remoteCmds) {
@@ -1000,12 +1004,14 @@ export async function hydrateCommandsFromGitHubRepo(options?: {
         const exactSha = computeGitBlobSha(localBuf);
         if (exactSha === entry.sha) {
           skippedCount++;
+          localMatchedPaths.push(entry.path);
           continue;
         }
         // Tolerate CRLF vs LF checkout differences without triggering downloads
         const lfText = localBuf.toString('utf8').replace(/\r\n/g, '\n');
         if (computeGitBlobSha(lfText) === entry.sha) {
           skippedCount++;
+          localMatchedPaths.push(entry.path);
           continue;
         }
         toDownload.push({ relPath: entry.path, remoteSha: entry.sha, existedLocally: true });
@@ -1063,6 +1069,7 @@ export async function hydrateCommandsFromGitHubRepo(options?: {
     skippedCount,
     failedCount,
     hydratedFiles,
+    localMatchedPaths,
     error: null,
   };
 }

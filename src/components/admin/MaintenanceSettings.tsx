@@ -52,7 +52,7 @@ export const MaintenanceSettings: React.FC<MaintenanceSettingsProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [savingToggle, setSavingToggle] = useState<'website' | 'creator' | null>(null);
   const [previewVariant, setPreviewVariant] = useState<'website' | 'creator' | null>(null);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'warning' | 'error'; text: string } | null>(null);
 
   // Keep parent callbacks in refs so inline arrow functions in AdminDashboard never trigger infinite re-fetches
   const onStatusChangedRef = useRef(onStatusChanged);
@@ -149,8 +149,16 @@ export const MaintenanceSettings: React.FC<MaintenanceSettingsProps> = ({
           : next
       );
       onStatusChangedRef.current?.(next);
-      setFeedback({ type: 'success', text: successText });
-      onNotifyRef.current?.('success', successText);
+      if (json.cloudSynced === false) {
+        const warnText =
+          json.message ||
+          'Saved locally — GitHub/Supabase sync failed, so this may reset on restart until sync succeeds.';
+        setFeedback({ type: 'warning', text: warnText });
+        onNotifyRef.current?.('warn', warnText);
+      } else {
+        setFeedback({ type: 'success', text: successText });
+        onNotifyRef.current?.('success', successText);
+      }
       return true;
     } catch (err: any) {
       if (seq !== requestSeqRef.current) return false;
@@ -357,7 +365,9 @@ export const MaintenanceSettings: React.FC<MaintenanceSettingsProps> = ({
             className={`rounded-2xl px-4 py-3 border text-xs font-semibold flex items-center gap-2 ${
               feedback.type === 'success'
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                : 'bg-rose-50 border-rose-200 text-rose-800'
+                : feedback.type === 'warning'
+                  ? 'bg-amber-50 border-amber-300 text-amber-900'
+                  : 'bg-rose-50 border-rose-200 text-rose-800'
             }`}
           >
             {feedback.type === 'success' ? (

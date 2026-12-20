@@ -266,6 +266,26 @@ export async function pushBotSettingsToGitHub(
 
   const payload = buildPortableBotSettingsPayload(rawSettings, rawTimestamps, Date.now());
   const contentHash = sha256Hex(JSON.stringify(payload.botSettings));
+  if (!options?.force && lastPushedSettingsHash === null) {
+    const existingRemote = await githubRepoGetFileWithConfig(
+      GITHUB_BOT_SETTINGS_PATH,
+      vaultCfg,
+      options?.timeoutMs ?? 6_000
+    ).catch(() => null);
+    if (existingRemote?.exists && existingRemote.content) {
+      try {
+        const json = JSON.parse(existingRemote.content) as Partial<GitHubBotSettingsPayload>;
+        if (json && typeof json.botSettings === 'object' && json.botSettings !== null) {
+          const cleanRemote = buildPortableBotSettingsPayload(
+            json.botSettings as Record<string, string>,
+            (json.settingTimestamps || {}) as Record<string, number>,
+            Number(json.updatedAt || Date.now())
+          );
+          lastPushedSettingsHash = sha256Hex(JSON.stringify(cleanRemote.botSettings));
+        }
+      } catch {}
+    }
+  }
   if (!options?.force && lastPushedSettingsHash === contentHash) {
     return {
       configured: true,
@@ -333,6 +353,28 @@ export async function pushHerokuServersToGitHub(
     state.strategy === 'fill_local_first' ? 'fill_local_first' : 'least_loaded';
   const explicitEmpty = Boolean(state.explicitEmpty && workers.length === 0);
   const contentHash = sha256Hex(JSON.stringify({ workers, strategy, explicitEmpty }));
+
+  if (!options?.force && lastPushedServersHash === null) {
+    const existingRemote = await githubRepoGetFileWithConfig(
+      GITHUB_HEROKU_SERVERS_PATH,
+      vaultCfg,
+      options?.timeoutMs ?? 6_000
+    ).catch(() => null);
+    if (existingRemote?.exists && existingRemote.content) {
+      try {
+        const json = JSON.parse(existingRemote.content) as Partial<GitHubHerokuServersPayload>;
+        if (json && Array.isArray(json.workers)) {
+          const remWorkers = normalizeUrlList(json.workers);
+          const remStrategy: 'least_loaded' | 'fill_local_first' =
+            json.strategy === 'fill_local_first' ? 'fill_local_first' : 'least_loaded';
+          const remEmpty = Boolean(json.explicitEmpty && remWorkers.length === 0);
+          lastPushedServersHash = sha256Hex(
+            JSON.stringify({ workers: remWorkers, strategy: remStrategy, explicitEmpty: remEmpty })
+          );
+        }
+      } catch {}
+    }
+  }
 
   if (!options?.force && lastPushedServersHash === contentHash) {
     return {

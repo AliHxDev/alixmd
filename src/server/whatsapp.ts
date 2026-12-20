@@ -1498,6 +1498,7 @@ class WhatsAppService {
   private supabaseStatePullVerified = false;
   private supabaseServersPullVerified = false;
   private supabaseServersExplicitEmpty = false;
+  private hasUnsyncedGitHubCommands = false;
   private inFlightLazyStatePull: Promise<boolean> | null = null;
   private lastLazyStatePullAt = 0;
   private sessionsBootstrapSettled = false;
@@ -2772,7 +2773,7 @@ class WhatsAppService {
           }
           const fastApplied = botDb.restoreSettingsSnapshot(fastSettingsCopy, {
             settingTimestamps: sbBotStateRes.botSettings.settingTimestamps,
-            allowUntimestampedOverwrite: true,
+            allowUntimestampedOverwrite: false,
           });
           if (fastApplied > 0) {
             invalidateMenuImageCache();
@@ -3154,7 +3155,7 @@ class WhatsAppService {
             sanitizeVaultSettingsForNode(layer.botSettings),
             {
               settingTimestamps: layer.settingTimestamps,
-              allowUntimestampedOverwrite: true,
+              allowUntimestampedOverwrite: false,
             }
           );
         } catch (settingsRestoreErr: any) {
@@ -4030,7 +4031,7 @@ class WhatsAppService {
           if (sbBotState?.botSettings?.botSettings && typeof sbBotState.botSettings.botSettings === 'object') {
             restoredSettingsTotal += botDb.restoreSettingsSnapshot(sbBotState.botSettings.botSettings, {
               settingTimestamps: sbBotState.botSettings.settingTimestamps,
-              allowUntimestampedOverwrite: true,
+              allowUntimestampedOverwrite: false,
             });
           }
           if (sbAcc?.snapshotJson) {
@@ -4604,7 +4605,7 @@ class WhatsAppService {
           const activeSock = this.sock;
           void withTimeout(
             Promise.resolve((activeSock as any).sendPresenceUpdate('available')),
-            8000,
+            12000,
             'Watchdog presence probe timeout'
           )
             .then(() => {
@@ -4615,9 +4616,9 @@ class WhatsAppService {
             .catch(() => {
               if (this.sock !== activeSock || this.isShuttingDown) return;
               this.primaryWatchdogProbeFailures++;
-              if (this.primaryWatchdogProbeFailures >= 3 && !this.isInitializing) {
+              if (this.primaryWatchdogProbeFailures >= 5 && !this.isInitializing) {
                 this.primaryWatchdogProbeFailures = 0;
-                this.addLog('Watchdog detected unresponsive zombie socket after 3 failed probes. Reviving...', 'warn');
+                this.addLog('Watchdog detected unresponsive zombie socket after 5 failed probes. Reviving...', 'warn');
                 try {
                   activeSock.ev.removeAllListeners('connection.update');
                   activeSock.end(undefined);
@@ -4651,7 +4652,7 @@ class WhatsAppService {
             const secSock = info.sock;
             void withTimeout(
               Promise.resolve((secSock as any).sendPresenceUpdate('available')),
-              8000,
+              12000,
               'Secondary probe timeout'
             )
               .then(() => {
@@ -4663,7 +4664,7 @@ class WhatsAppService {
                 if (this.secondarySessions.get(secPhone)?.sock !== secSock || this.isShuttingDown) return;
                 const nextFailures = (this.secondaryWatchdogProbeFailures.get(secPhone) || 0) + 1;
                 this.secondaryWatchdogProbeFailures.set(secPhone, nextFailures);
-                if (nextFailures >= 3 && !this.secondaryReconnectTimers.has(secPhone)) {
+                if (nextFailures >= 5 && !this.secondaryReconnectTimers.has(secPhone)) {
                   this.secondaryWatchdogProbeFailures.delete(secPhone);
                   this.addLog(`Watchdog detected zombie channel for +${secPhone}. Reviving...`, 'warn');
                   try {
@@ -5970,7 +5971,8 @@ class WhatsAppService {
   }
 
   public async waitForFastStateBootstrap(timeoutMs = 3500): Promise<void> {
-    if (!isSupabaseVaultConfigured() || this.fastStateBootstrapSettled || this.cloudVaultBootstrapSettled) {
+    const ghConfigured = isGitHubConfigSyncActive(botDb.getSettings(), process.env);
+    if ((!isSupabaseVaultConfigured() && !ghConfigured) || this.fastStateBootstrapSettled || this.cloudVaultBootstrapSettled) {
       return;
     }
     try {
@@ -6267,7 +6269,9 @@ class WhatsAppService {
     force?: boolean;
     timeoutMs?: number;
   }): Promise<boolean> {
-    if (!isSupabaseVaultConfigured() || this.isShuttingDown || sessionCloudSync.isWorkerNode()) {
+    const sbConfigured = isSupabaseVaultConfigured();
+    const ghConfigured = isGitHubConfigSyncActive(botDb.getSettings(), process.env);
+    if ((!sbConfigured && !ghConfigured) || this.isShuttingDown || sessionCloudSync.isWorkerNode()) {
       return true;
     }
     const wantServers = options?.includeServers !== false;
@@ -6306,10 +6310,10 @@ class WhatsAppService {
       const ghCoveredServers = Boolean(ghRes?.ok && ghRes.servers);
 
       const [sbSrv, sbBotState] = await Promise.all([
-        pullServers && !ghCoveredServers
+        sbConfigured && pullServers && !ghCoveredServers
           ? supabaseVault.pullClusterServers().catch(() => null)
           : Promise.resolve(null),
-        pullSettings && !ghCoveredSettings
+        sbConfigured && pullSettings && !ghCoveredSettings
           ? supabaseVault.pullAllBotStateRows().catch(() => null)
           : Promise.resolve(null),
       ]);
@@ -6320,9 +6324,11 @@ class WhatsAppService {
         if (ghRes?.settings) {
           const appliedGh = botDb.restoreSettingsSnapshot(ghRes.settings.botSettings, {
             settingTimestamps: ghRes.settings.settingTimestamps,
-            allowUntimestampedOverwrite: true,
+            allowUntimestampedOverwrite: false,
           });
           if (appliedGh > 0) changed = true;
+          this.supabaseStatePullVerified = true;
+        } else if (!sbConfigured && ghRes?.ok && pullSettings) {
           this.supabaseStatePullVerified = true;
         }
         if (ghRes?.servers) {
@@ -6350,7 +6356,7 @@ class WhatsAppService {
             delete copy[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
             const applied = botDb.restoreSettingsSnapshot(copy, {
               settingTimestamps: sbBotState.botSettings.settingTimestamps,
-              allowUntimestampedOverwrite: true,
+              allowUntimestampedOverwrite: false,
             });
             if (applied > 0) changed = true;
           }
@@ -6467,7 +6473,14 @@ class WhatsAppService {
     return bounded;
   }
 
-  public async flushSupabaseBotStateNow(): Promise<boolean> {
+  public markGitHubCommandSyncFailure(failed = true): void {
+    this.hasUnsyncedGitHubCommands = Boolean(failed);
+  }
+
+  public async flushSupabaseBotStateNow(options?: {
+    skipGitHubSettingsPush?: boolean;
+    pushSettingsToGitHub?: boolean;
+  }): Promise<boolean> {
     if (!isSupabaseVaultConfigured() || this.isApplyingVaultRestore || sessionCloudSync.isWorkerNode()) {
       return false;
     }
@@ -6533,16 +6546,24 @@ class WhatsAppService {
         const commandsInGitHubOnly = isGitHubCommandsSyncActive(botDb.getSettings(), process.env);
         const autoJoins = botDb.getAutoJoinPersistenceSnapshot();
 
-        // Offload bot settings to GitHub when configured so Supabase stays super fast & light
-        if (commandsInGitHubOnly) {
-          void pushBotSettingsToGitHub(botDb.getSettings(), botDb.getSettingTimestamps(), {
+        // Only push bot settings to GitHub when explicitly requested by an admin action —
+        // NEVER from background group-store/pairing/retry timers, otherwise commits to `main`
+        // can trigger continuous Heroku auto-deploy restart loops.
+        // Always persist bot_settings to Supabase unless the caller explicitly pushed to GitHub.
+        let ghSettingsOk = false;
+        if (commandsInGitHubOnly && options?.pushSettingsToGitHub && !options?.skipGitHubSettingsPush) {
+          const ghRes = await pushBotSettingsToGitHub(botDb.getSettings(), botDb.getSettingTimestamps(), {
             env: process.env,
             timeoutMs: 6000,
-          }).catch(() => {});
+          }).catch(() => null);
+          ghSettingsOk = Boolean(ghRes?.synced);
         }
 
+        const shouldKeepCommandsInSupabase =
+          !commandsInGitHubOnly || this.hasUnsyncedGitHubCommands;
+
         const [ok1, ok2, ok3] = await Promise.all([
-          commandsInGitHubOnly
+          ghSettingsOk
             ? Promise.resolve(true)
             : supabaseVault.upsertBotStateRow('bot_settings', {
                 botSettings: leanSettings,
@@ -6553,7 +6574,7 @@ class WhatsAppService {
                 updatedAt: Date.now(),
               }),
           supabaseVault.upsertBotStateRow('commands_snapshot', {
-            customCommands: commandsInGitHubOnly ? [] : cmdSnap.customCommands,
+            customCommands: shouldKeepCommandsInSupabase ? cmdSnap.customCommands : [],
             deletedBuiltInCommands: cmdSnap.deletedBuiltInCommands,
             deletedCustomCommands: cmdSnap.deletedCustomCommands,
             deletedCategories: cmdSnap.deletedCategories,
@@ -6612,20 +6633,30 @@ class WhatsAppService {
         env: process.env,
         timeoutMs: 12_000,
       });
-      if (!res.ok || res.hydratedFiles.length === 0) return 0;
+      if (!res.ok) return 0;
+      const deletedSet = new Set(
+        (botDb.getCommandPersistenceSnapshot().deletedCustomCommands || []).map((d) =>
+          String(d?.name || '').trim().toLowerCase()
+        )
+      );
       let syncedLocal = 0;
-      for (const file of res.hydratedFiles) {
-        reloadFolderCommandFile(file.relPath);
-        const meta = parseCommandHeaderMetadata(file.content, file.relPath);
+
+      const registerCommandModule = (relPath: string, content: string, reloadFile: boolean) => {
+        if (!content || !content.trim()) return;
+        if (reloadFile) {
+          reloadFolderCommandFile(relPath);
+        }
+        const meta = parseCommandHeaderMetadata(content, relPath);
+        if (deletedSet.has(meta.name.toLowerCase())) return;
         const existing = botDb.getCommandByName(meta.name);
         if (existing) {
-          if (existing.source_code !== file.content || existing.is_js !== 1) {
+          if (reloadFile && (existing.source_code !== content || existing.is_js !== 1)) {
             botDb.updateCommand(existing.id, {
               description: meta.description || existing.description,
               category: meta.category || existing.category,
               aliases: meta.aliases || existing.aliases,
-              source_code: file.content,
-              file_name: file.fileName,
+              source_code: content,
+              file_name: meta.fileName,
               is_js: true,
               last_loaded_at: Date.now(),
               last_error: null,
@@ -6641,8 +6672,8 @@ class WhatsAppService {
               response: `Command .${meta.name} executed.`,
               aliases: meta.aliases,
               enabled: true,
-              source_code: file.content,
-              file_name: file.fileName,
+              source_code: content,
+              file_name: meta.fileName,
               is_js: true,
               last_loaded_at: Date.now(),
               last_error: null,
@@ -6650,10 +6681,27 @@ class WhatsAppService {
             syncedLocal++;
           } catch {}
         }
+      };
+
+      for (const file of res.hydratedFiles) {
+        registerCommandModule(file.relPath, file.content, true);
       }
-      if (res.hydratedCount > 0) {
+
+      // Also ensure SHA-matched commands already on disk are registered in SQLite if the DB restarted empty
+      const rootDir = process.cwd();
+      const commandsBase = path.resolve(rootDir, 'commands');
+      for (const relPath of res.localMatchedPaths || []) {
+        try {
+          const absPath = path.resolve(rootDir, relPath);
+          if (!absPath.startsWith(commandsBase + path.sep) || !fs.existsSync(absPath)) continue;
+          const diskContent = fs.readFileSync(absPath, 'utf8');
+          registerCommandModule(relPath, diskContent, false);
+        } catch {}
+      }
+
+      if (res.hydratedCount > 0 || syncedLocal > 0) {
         console.log(
-          `[GitHubCommands] Hydrated ${res.hydratedCount} command file(s) from ${res.repo} (${res.branch}) directly into commands/`
+          `[GitHubCommands] Hydrated ${res.hydratedCount} downloaded / ${syncedLocal} registered command file(s) from ${res.repo} (${res.branch})`
         );
       }
       return syncedLocal;
@@ -6663,11 +6711,17 @@ class WhatsAppService {
     }
   }
 
-  public async syncCommandsToSupabaseNow(timeoutMs = 5000): Promise<boolean> {
+  public async syncCommandsToSupabaseNow(
+    timeoutMs = 5000,
+    options?: { forceSupabaseFallback?: boolean }
+  ): Promise<boolean> {
     if (!isSupabaseVaultConfigured() || this.isShuttingDown || sessionCloudSync.isWorkerNode()) {
       return false;
     }
-    if (isGitHubCommandsSyncActive(botDb.getSettings(), process.env)) {
+    if (
+      !options?.forceSupabaseFallback &&
+      isGitHubCommandsSyncActive(botDb.getSettings(), process.env)
+    ) {
       return false;
     }
     this.hasPendingAdminMutation = true;
@@ -6946,7 +7000,10 @@ class WhatsAppService {
    * Immediately flushes admin mutations (settings, auto-join channels/groups, menu image, commands,
    * Bot Creator accounts & cluster worker servers) to Supabase Permanent Storage with a bounded wait.
    */
-  public async syncAdminStateToCloudVault(timeoutMs = 12000): Promise<boolean> {
+  public async syncAdminStateToCloudVault(
+    timeoutMs = 12000,
+    options?: { skipGitHubSettingsPush?: boolean }
+  ): Promise<boolean> {
     if (!isSupabaseVaultConfigured() || this.isShuttingDown) {
       return false;
     }
@@ -6975,7 +7032,7 @@ class WhatsAppService {
         let sbStateOk = true;
         let sbServersOk = true;
         if (!sessionCloudSync.isWorkerNode()) {
-          const tasks: Promise<boolean>[] = [this.flushSupabaseBotStateNow().catch(() => false)];
+          const tasks: Promise<boolean>[] = [this.flushSupabaseBotStateNow(options).catch(() => false)];
           if (this.supabaseDirtyServers) {
             tasks.push(this.syncClusterServersToSupabaseNow({ timeoutMs: 5000 }).catch(() => false));
           }
@@ -7521,7 +7578,7 @@ class WhatsAppService {
       if (sbBotStateRes?.botSettings?.botSettings) {
         restoredSettings += botDb.restoreSettingsSnapshot(sbBotStateRes.botSettings.botSettings, {
           settingTimestamps: sbBotStateRes.botSettings.settingTimestamps,
-          allowUntimestampedOverwrite: true,
+          allowUntimestampedOverwrite: false,
         });
       }
 
