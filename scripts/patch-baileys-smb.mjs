@@ -499,7 +499,7 @@ const decodeWaMessagePath = path.resolve(
 if (fs.existsSync(decodeWaMessagePath)) {
   let decodeSrc = fs.readFileSync(decodeWaMessagePath, 'utf-8');
   if (decodeSrc.includes('__ALIX_SESSION_RETRY_ERRORS__')) {
-    console.log('[patch-baileys-smb] Baileys decode-wa-message sessionRecordErrors patch already applied.');
+    console.log('[patch-baileys-smb] Baileys decode-wa-message decryption retry patch already applied.');
   } else {
     const oldSessionErrCfg = `export const DECRYPTION_RETRY_CONFIG = {
     maxRetries: 3,
@@ -522,7 +522,7 @@ export const DECRYPTION_RETRY_CONFIG = {
     if (decodeSrc.includes(oldSessionErrCfg)) {
       decodeSrc = decodeSrc.replace(oldSessionErrCfg, newSessionErrCfg);
       fs.writeFileSync(decodeWaMessagePath, decodeSrc, 'utf-8');
-      console.log('[patch-baileys-smb] Applied Baileys decode-wa-message Bad MAC / session error classification patch.');
+      console.log('[patch-baileys-smb] Applied Baileys decode-wa-message Bad MAC decryption retry patch.');
     } else {
       console.warn('[patch-baileys-smb] Expected decode-wa-message.js DECRYPTION_RETRY_CONFIG pattern not found; skipping.');
     }
@@ -865,7 +865,7 @@ if (fs.existsSync(socketPath)) {
 if (fs.existsSync(messagesRecvPath)) {
   let recvFinishSrc = fs.readFileSync(messagesRecvPath, 'utf-8');
   if (recvFinishSrc.includes('__ALIX_LOG_LINK_CODE_ERROR__')) {
-    console.log('[patch-baileys-smb] Baileys companion_finish error telemetry patch already applied.');
+    console.log('[patch-baileys-smb] Baileys companion_finish telemetry patch already applied.');
   } else {
     const oldCompanionFinishQuery = `                await query({
                     tag: 'iq',
@@ -959,7 +959,7 @@ if (fs.existsSync(messagesRecvPath)) {
     if (recvFinishSrc.includes(oldCompanionFinishQuery)) {
       recvFinishSrc = recvFinishSrc.replace(oldCompanionFinishQuery, newCompanionFinishQuery);
       fs.writeFileSync(messagesRecvPath, recvFinishSrc, 'utf-8');
-      console.log('[patch-baileys-smb] Applied Baileys companion_finish error telemetry & 20s timeout patch.');
+      console.log('[patch-baileys-smb] Applied Baileys companion_finish telemetry & 20s timeout patch.');
     } else {
       console.warn('[patch-baileys-smb] Expected messages-recv.js companion_finish pattern not found; skipping.');
     }

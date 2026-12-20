@@ -118,7 +118,7 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
   const [supabaseSetupSql, setSupabaseSetupSql] = useState<string | null>(null);
   const backupFileInputRef = useRef<HTMLInputElement | null>(null);
   const [feedback, setFeedback] = useState<{
-    type: 'success' | 'error';
+    type: 'success' | 'warning' | 'error';
     text: string;
   } | null>(null);
 
@@ -170,7 +170,15 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
       }
       setCluster(json.data);
       setBulkText(json.data.workerUrlsRaw || '');
-      setFeedback({ type: 'success', text: successMsg });
+      const didMutate = payload.workerUrls !== undefined || payload.strategy !== undefined;
+      if (didMutate && json.cloudSynced === false) {
+        setFeedback({
+          type: 'warning',
+          text: 'Saved locally — Supabase sync pending. Connect Supabase so servers persist across restarts.',
+        });
+      } else {
+        setFeedback({ type: 'success', text: successMsg });
+      }
       return true;
     } catch (err: any) {
       setFeedback({
@@ -861,11 +869,15 @@ export const HerokuWorkersCard: React.FC<HerokuWorkersCardProps> = ({
           className={`p-3 rounded-xl border text-xs font-semibold flex items-center gap-2 ${
             feedback.type === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-              : 'bg-rose-50 border-rose-200 text-rose-800'
+              : feedback.type === 'warning'
+                ? 'bg-amber-50 border-amber-200 text-amber-800'
+                : 'bg-rose-50 border-rose-200 text-rose-800'
           }`}
         >
           {feedback.type === 'success' ? (
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          ) : feedback.type === 'warning' ? (
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
           ) : (
             <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
           )}

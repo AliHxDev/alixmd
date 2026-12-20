@@ -1490,6 +1490,11 @@ const buildAdminClusterSnapshot = async (forceProbe = false, overrideWorkerUrls?
 apiRouter.get('/admin/cluster', requireAdminAuth, async (_req: Request, res: Response) => {
   try {
     await whatsappService.waitForFastStateBootstrap(4000);
+    await whatsappService.ensureSupabaseStateHydrated({
+      includeServers: true,
+      includeSettings: false,
+      timeoutMs: 3500,
+    });
     const data = await buildAdminClusterSnapshot(false);
     res.json({ success: true, data });
   } catch (err: any) {
@@ -1551,15 +1556,17 @@ apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, re
           strategy === 'least_loaded' || strategy === 'fill_local_first' ? strategy : undefined,
         allowEmptyOverwrite: workerUrls !== undefined && cleanedWorkerList.length === 0,
         removedUrls: workerUrls !== undefined ? removedWorkerUrls : undefined,
-        timeoutMs: 5000,
+        timeoutMs: 8000,
       });
       void whatsappService.flushSupabaseBotStateNow().catch(() => false);
     }
 
     // Push commands, categories & settings to any newly connected or out-of-sync workers immediately
-    const effectiveRaw = normalizedRaw !== undefined
-      ? normalizedRaw
-      : resolveEffectiveClusterWorkerUrls(botDb.getSettings().cluster_worker_urls);
+    const effectiveRaw = serversCloudSynced
+      ? resolveEffectiveClusterWorkerUrls(botDb.getSettings().cluster_worker_urls)
+      : normalizedRaw !== undefined
+        ? normalizedRaw
+        : resolveEffectiveClusterWorkerUrls(botDb.getSettings().cluster_worker_urls);
     if (effectiveRaw) {
       await clusterBalancer.syncStateToAllWorkers({
         rawWorkerUrls: effectiveRaw,
@@ -1568,7 +1575,7 @@ apiRouter.post('/admin/cluster/probe', requireAdminAuth, async (req: Request, re
       }).catch(() => {});
     }
 
-    const data = await buildAdminClusterSnapshot(true, normalizedRaw);
+    const data = await buildAdminClusterSnapshot(true, serversCloudSynced ? undefined : normalizedRaw);
     res.json({ success: true, cloudSynced: serversCloudSynced, data });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to probe cluster workers' });
@@ -4910,6 +4917,11 @@ apiRouter.get('/admin/logs', requireAdminAuth, (_req: Request, res: Response) =>
 // Retrieve bot settings
 apiRouter.get('/admin/settings', requireAdminAuth, async (_req: Request, res: Response) => {
   await whatsappService.waitForFastStateBootstrap(4000);
+  await whatsappService.ensureSupabaseStateHydrated({
+    includeServers: false,
+    includeSettings: true,
+    timeoutMs: 3500,
+  });
   const settings = sanitizePublicBotSettings(botDb.getSettings());
   res.json({ success: true, data: settings });
 });
@@ -4917,6 +4929,11 @@ apiRouter.get('/admin/settings', requireAdminAuth, async (_req: Request, res: Re
 // Maintenance Mode Management (Admin-only, persisted in SQLite + synced via bot_settings vault)
 apiRouter.get('/admin/maintenance', requireAdminAuth, async (_req: Request, res: Response) => {
   await whatsappService.waitForFastStateBootstrap(4000);
+  await whatsappService.ensureSupabaseStateHydrated({
+    includeServers: false,
+    includeSettings: true,
+    timeoutMs: 3500,
+  });
   const state = getCurrentMaintenanceState();
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
   return res.json({
@@ -5094,11 +5111,12 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
         prevSettingsSnapshot.menu_forward_channel_jid
       );
     }
-    await whatsappService.syncAdminStateToCloudVault(4000);
+    const settingsCloudSynced = await whatsappService.syncAdminStateToCloudVault(7000);
     scheduleClusterPushSync();
     botDb.logAudit('UPDATE_SETTINGS_BATCH', `Updated ${count} bot settings in batch`, ip);
     return res.json({
       success: true,
+      cloudSynced: settingsCloudSynced,
       message: `${count} settings updated successfully.`,
       data: sanitizePublicBotSettings(botDb.getSettings()),
     });
@@ -5146,11 +5164,11 @@ apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Res
   if (key === 'menu_image_url' || key === 'menu_image_enabled') {
     invalidateMenuImageCache();
   }
-  await whatsappService.syncAdminStateToCloudVault(4000);
+  const settingsCloudSynced = await whatsappService.syncAdminStateToCloudVault(7000);
   scheduleClusterPushSync();
   botDb.logAudit('UPDATE_SETTING', `Updated setting ${key} = ${finalValue}`, ip);
 
-  res.json({ success: true, message: 'Setting updated successfully.' });
+  res.json({ success: true, cloudSynced: settingsCloudSynced, message: 'Setting updated successfully.' });
 });
 
 // ==========================================

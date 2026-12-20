@@ -1484,6 +1484,10 @@ class WhatsAppService {
     this.fastStateBootstrapResolve = resolve;
   });
   private supabaseStatePullVerified = false;
+  private supabaseServersPullVerified = false;
+  private supabaseServersExplicitEmpty = false;
+  private inFlightLazyStatePull: Promise<boolean> | null = null;
+  private lastLazyStatePullAt = 0;
   private sessionsBootstrapSettled = false;
   private sessionsBootstrapResolve: (() => void) | null = null;
   private sessionsBootstrapPromise: Promise<void> = new Promise<void>((resolve) => {
@@ -2680,6 +2684,10 @@ class WhatsAppService {
           ])
         : [null, null];
       sbServersStartupRes = pulledSbServers;
+      if (pulledSbServers?.ok) {
+        this.supabaseServersPullVerified = true;
+        this.supabaseServersExplicitEmpty = Boolean(pulledSbServers.state?.explicitEmpty);
+      }
       if (sbBotStateRes?.ok) {
         this.supabaseStatePullVerified = true;
       }
@@ -2761,16 +2769,30 @@ class WhatsAppService {
           } catch {}
         }
 
-        if (!treatAsWorkerFast && (sbServersStartupRes?.state || sbBotStateRes?.botSettings?.knownWorkerUrls?.length)) {
+        if (
+          !treatAsWorkerFast &&
+          (sbServersStartupRes?.state ||
+            sbBotStateRes?.botSettings?.knownWorkerUrls?.length ||
+            sbBotStateRes?.botSettings?.botSettings?.cluster_worker_urls)
+        ) {
           const curFast = botDb.getSettings();
           const mergedFastUrls = new Set<string>();
           for (const u of parseClusterWorkerUrls(curFast.cluster_worker_urls, fastSelfUrl || undefined)) {
             const clean = normalizeWorkerBaseUrl(u);
             if (clean) mergedFastUrls.add(clean);
           }
-          for (const u of sbBotStateRes?.botSettings?.knownWorkerUrls || []) {
-            const clean = normalizeWorkerBaseUrl(u);
-            if (clean) mergedFastUrls.add(clean);
+          if (!sbServersStartupRes?.state?.explicitEmpty) {
+            for (const u of sbBotStateRes?.botSettings?.knownWorkerUrls || []) {
+              const clean = normalizeWorkerBaseUrl(u);
+              if (clean) mergedFastUrls.add(clean);
+            }
+            for (const u of parseClusterWorkerUrls(
+              sbBotStateRes?.botSettings?.botSettings?.cluster_worker_urls,
+              fastSelfUrl || undefined
+            )) {
+              const clean = normalizeWorkerBaseUrl(u);
+              if (clean) mergedFastUrls.add(clean);
+            }
           }
           const mergedFastServers = mergeClusterServerStates(
             {
@@ -3934,6 +3956,10 @@ class WhatsAppService {
         try {
           if (sbBotState?.ok) {
             this.supabaseStatePullVerified = true;
+          }
+          if (sbSrv?.ok) {
+            this.supabaseServersPullVerified = true;
+            this.supabaseServersExplicitEmpty = Boolean(sbSrv.state?.explicitEmpty);
           }
           if (sbBotState?.botSettings?.botSettings && typeof sbBotState.botSettings.botSettings === 'object') {
             restoredSettingsTotal += botDb.restoreSettingsSnapshot(sbBotState.botSettings.botSettings, {
@@ -6123,8 +6149,28 @@ class WhatsAppService {
       );
       if (res.ok) {
         this.supabaseDirtyServers = false;
-        if (res.mergedState.workerUrls.length > workerList.length) {
+        this.supabaseServersPullVerified = true;
+        this.supabaseServersExplicitEmpty = Boolean(res.mergedState.explicitEmpty);
+        const requestedKey = workerList
+          .map((u) => normalizeClusterUrlKey(u))
+          .filter(Boolean)
+          .sort()
+          .join('|');
+        const mergedKey = res.mergedState.workerUrls
+          .map((u) => normalizeClusterUrlKey(u))
+          .filter(Boolean)
+          .sort()
+          .join('|');
+        if (mergedKey !== requestedKey) {
+          if (res.mergedState.workerUrls.length > 0) {
+            clusterBalancer.recordKnownPeerUrls(res.mergedState.workerUrls);
+          }
           botDb.updateSetting('cluster_worker_urls', res.mergedState.workerUrls.join('\n'), {
+            timestamp: res.mergedState.updatedAt || Date.now(),
+          });
+        }
+        if (res.mergedState.strategy && res.mergedState.strategy !== strategy) {
+          botDb.updateSetting('cluster_load_balancer_strategy', res.mergedState.strategy, {
             timestamp: res.mergedState.updatedAt || Date.now(),
           });
         }
@@ -6147,6 +6193,173 @@ class WhatsAppService {
       });
     }
     return ok;
+  }
+
+  public async ensureSupabaseStateHydrated(options?: {
+    includeServers?: boolean;
+    includeSettings?: boolean;
+    force?: boolean;
+    timeoutMs?: number;
+  }): Promise<boolean> {
+    if (!isSupabaseVaultConfigured() || this.isShuttingDown || sessionCloudSync.isWorkerNode()) {
+      return true;
+    }
+    const wantServers = options?.includeServers !== false;
+    const wantSettings = options?.includeSettings !== false;
+    const curSettings = botDb.getSettings();
+    const selfUrl = keepAliveService.getStatus().renderUrl || curSettings.render_url || '';
+    const hasLocalWorkers =
+      parseClusterWorkerUrls(curSettings.cluster_worker_urls, selfUrl || undefined).length > 0;
+    const needServers =
+      wantServers &&
+      (!this.supabaseServersPullVerified || (!hasLocalWorkers && !this.supabaseServersExplicitEmpty));
+    const needSettings = wantSettings && !this.supabaseStatePullVerified;
+    if (!options?.force && !needServers && !needSettings) {
+      return true;
+    }
+    if (!options?.force && this.inFlightLazyStatePull) {
+      return this.inFlightLazyStatePull;
+    }
+    const now = Date.now();
+    // Lightweight cooldown prevents repeated admin refreshes from hammering a waking Supabase DB
+    if (!options?.force && now - this.lastLazyStatePullAt < 10_000) {
+      return false;
+    }
+    this.lastLazyStatePullAt = now;
+
+    const runPull = async (): Promise<boolean> => {
+      const pullServers = Boolean(options?.force ? wantServers : needServers);
+      const pullSettings = Boolean(options?.force ? wantSettings : needSettings);
+      const [sbSrv, sbBotState] = await Promise.all([
+        pullServers ? supabaseVault.pullClusterServers().catch(() => null) : Promise.resolve(null),
+        pullSettings ? supabaseVault.pullAllBotStateRows().catch(() => null) : Promise.resolve(null),
+      ]);
+
+      let changed = false;
+      this.isApplyingVaultRestore = true;
+      try {
+        if (sbBotState?.ok) {
+          this.supabaseStatePullVerified = true;
+          if (sbBotState.botSettings?.botSettings && typeof sbBotState.botSettings.botSettings === 'object') {
+            const copy: Record<string, string> = { ...sbBotState.botSettings.botSettings };
+            delete copy[MULTI_TENANT_SNAPSHOT_SETTING_KEY];
+            const applied = botDb.restoreSettingsSnapshot(copy, {
+              settingTimestamps: sbBotState.botSettings.settingTimestamps,
+              allowUntimestampedOverwrite: true,
+            });
+            if (applied > 0) changed = true;
+          }
+          if (sbBotState.autoJoins?.autoJoins?.length) {
+            try {
+              botDb.restoreAutoJoinPersistenceSnapshot(sbBotState.autoJoins.autoJoins);
+            } catch {}
+          }
+          if (sbBotState.commands) {
+            try {
+              botDb.restoreCommandPersistenceSnapshot({
+                customCommands: sbBotState.commands.customCommands,
+                deletedBuiltInCommands: sbBotState.commands.deletedBuiltInCommands,
+                deletedCustomCommands: sbBotState.commands.deletedCustomCommands,
+                deletedCategories: sbBotState.commands.deletedCategories,
+                customCategories: sbBotState.commands.customCategories,
+              });
+            } catch {}
+          }
+        }
+
+        if (pullServers && (sbSrv?.ok || sbBotState?.ok)) {
+          if (sbSrv?.ok) {
+            this.supabaseServersPullVerified = true;
+            this.supabaseServersExplicitEmpty = Boolean(sbSrv.state?.explicitEmpty);
+          }
+          const latestSettings = botDb.getSettings();
+          const localUrls = parseClusterWorkerUrls(latestSettings.cluster_worker_urls, selfUrl || undefined);
+          const candidateUrls = new Set<string>(
+            localUrls.map((u) => normalizeWorkerBaseUrl(u)).filter(Boolean)
+          );
+          if (!sbSrv?.state?.explicitEmpty) {
+            for (const u of sbBotState?.botSettings?.knownWorkerUrls || []) {
+              const clean = normalizeWorkerBaseUrl(u);
+              if (clean) candidateUrls.add(clean);
+            }
+            for (const u of parseClusterWorkerUrls(
+              sbBotState?.botSettings?.botSettings?.cluster_worker_urls,
+              selfUrl || undefined
+            )) {
+              const clean = normalizeWorkerBaseUrl(u);
+              if (clean) candidateUrls.add(clean);
+            }
+          }
+          const mergedSrv = mergeClusterServerStates(
+            {
+              workerUrls: Array.from(candidateUrls),
+              strategy:
+                latestSettings.cluster_load_balancer_strategy === 'fill_local_first'
+                  ? 'fill_local_first'
+                  : 'least_loaded',
+              primaryUrl: selfUrl,
+              updatedAt: botDb.getSettingTimestamps().cluster_worker_urls || 0,
+            },
+            sbSrv?.state || null,
+            { allowEmptyOverwrite: Boolean(sbSrv?.state?.explicitEmpty) }
+          );
+          const prevKey = localUrls
+            .map((u) => normalizeClusterUrlKey(u))
+            .filter(Boolean)
+            .sort()
+            .join('|');
+          const nextKey = mergedSrv.workerUrls
+            .map((u) => normalizeClusterUrlKey(u))
+            .filter(Boolean)
+            .sort()
+            .join('|');
+          if (nextKey !== prevKey && (mergedSrv.workerUrls.length > 0 || sbSrv?.state?.explicitEmpty)) {
+            if (mergedSrv.workerUrls.length > 0) {
+              clusterBalancer.recordKnownPeerUrls(mergedSrv.workerUrls);
+            }
+            botDb.updateSetting('cluster_worker_urls', mergedSrv.workerUrls.join('\n'), {
+              timestamp: mergedSrv.updatedAt || Date.now(),
+            });
+            changed = true;
+          }
+          if (
+            mergedSrv.strategy &&
+            mergedSrv.strategy !== latestSettings.cluster_load_balancer_strategy &&
+            (mergedSrv.workerUrls.length > 0 || sbSrv?.state)
+          ) {
+            botDb.updateSetting('cluster_load_balancer_strategy', mergedSrv.strategy, {
+              timestamp: mergedSrv.updatedAt || Date.now(),
+            });
+            changed = true;
+          }
+        }
+      } finally {
+        this.isApplyingVaultRestore = false;
+      }
+
+      if (changed) {
+        invalidateMenuImageCache();
+        reloadRuntimeDatabaseFromBridge();
+        try {
+          keepAliveService.reloadFromDb();
+        } catch {}
+      }
+      return Boolean((!pullServers || sbSrv?.ok || sbBotState?.ok) && (!pullSettings || sbBotState?.ok));
+    };
+
+    const bounded = Promise.race([
+      runPull().catch(() => false),
+      new Promise<boolean>((resolve) => {
+        const t = setTimeout(() => resolve(false), Math.max(800, options?.timeoutMs ?? 3500));
+        if (t.unref) t.unref();
+      }),
+    ]).finally(() => {
+      if (this.inFlightLazyStatePull === bounded) {
+        this.inFlightLazyStatePull = null;
+      }
+    });
+    this.inFlightLazyStatePull = bounded;
+    return bounded;
   }
 
   public async flushSupabaseBotStateNow(): Promise<boolean> {
@@ -6584,7 +6797,7 @@ class WhatsAppService {
         if (!sessionCloudSync.isWorkerNode()) {
           const tasks: Promise<boolean>[] = [this.flushSupabaseBotStateNow().catch(() => false)];
           if (this.supabaseDirtyServers) {
-            tasks.push(this.syncClusterServersToSupabaseNow({ timeoutMs: 3500 }).catch(() => false));
+            tasks.push(this.syncClusterServersToSupabaseNow({ timeoutMs: 5000 }).catch(() => false));
           }
           const results = await Promise.all(tasks);
           sbStateOk = results[0];
