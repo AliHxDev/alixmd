@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
   AlertTriangle,
   Bot,
@@ -24,7 +24,7 @@ interface MaintenanceSettingsProps {
 }
 
 const MESSAGE_PRESETS = [
-  'We are migrating our WhatsApp session database for faster performance. Existing bots remain online.',
+  'We are performing scheduled upgrades for faster performance. Existing bots remain online.',
   'Bot Creator is temporarily paused while we deploy new updates. Please check back soon.',
   'Scheduled infrastructure maintenance is in progress. No re-pairing is needed.',
 ];
@@ -50,36 +50,57 @@ export const MaintenanceSettings: React.FC<MaintenanceSettingsProps> = ({
   });
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
+  const [savingToggle, setSavingToggle] = useState<'website' | 'creator' | null>(null);
   const [previewVariant, setPreviewVariant] = useState<'website' | 'creator' | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  const loadMaintenance = useCallback(async () => {
-    setIsLoading(true);
-    setFeedback(null);
+  // Keep parent callbacks in refs so inline arrow functions in AdminDashboard never trigger infinite re-fetches
+  const onStatusChangedRef = useRef(onStatusChanged);
+  const onNotifyRef = useRef(onNotify);
+  const requestSeqRef = useRef(0);
+
+  useEffect(() => {
+    onStatusChangedRef.current = onStatusChanged;
+  }, [onStatusChanged]);
+
+  useEffect(() => {
+    onNotifyRef.current = onNotify;
+  }, [onNotify]);
+
+  const loadMaintenance = useCallback(async (showSpinner = true) => {
+    const seq = ++requestSeqRef.current;
+    if (showSpinner) {
+      setIsLoading(true);
+    }
     try {
       const res = await apiFetch('/api/admin/maintenance', {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'application/json',
         },
+        cache: 'no-store',
       });
       const json = await res.json().catch(() => ({}));
+      if (seq !== requestSeqRef.current) return;
       if (res.ok && json.success && json.data) {
         setSavedState(json.data);
         setDraft(json.data);
-        onStatusChanged?.(json.data);
+        onStatusChangedRef.current?.(json.data);
       } else {
         setFeedback({ type: 'error', text: json.error || 'Could not load maintenance status.' });
       }
     } catch (err: any) {
+      if (seq !== requestSeqRef.current) return;
       setFeedback({ type: 'error', text: err?.message || 'Network error loading maintenance settings.' });
     } finally {
-      setIsLoading(false);
+      if (seq === requestSeqRef.current) {
+        setIsLoading(false);
+      }
     }
-  }, [token, onStatusChanged]);
+  }, [token]);
 
   useEffect(() => {
-    void loadMaintenance();
+    void loadMaintenance(true);
   }, [loadMaintenance]);
 
   const hasUnsavedChanges =
@@ -88,8 +109,14 @@ export const MaintenanceSettings: React.FC<MaintenanceSettingsProps> = ({
     draft.message.trim() !== savedState.message.trim() ||
     draft.eta.trim() !== savedState.eta.trim();
 
-  const applyUpdate = async (payload: Partial<MaintenanceModeStatus>, successText: string) => {
+  const applyUpdate = async (
+    payload: Partial<MaintenanceModeStatus>,
+    successText: string,
+    toggleTarget: 'website' | 'creator' | null = null
+  ) => {
+    const seq = ++requestSeqRef.current;
     setIsSaving(true);
+    setSavingToggle(toggleTarget);
     setFeedback(null);
     try {
       const res = await apiFetch('/api/admin/maintenance', {
@@ -102,24 +129,65 @@ export const MaintenanceSettings: React.FC<MaintenanceSettingsProps> = ({
         body: JSON.stringify(payload),
       });
       const json = await res.json().catch(() => ({}));
+      if (seq !== requestSeqRef.current) return false;
       if (!res.ok || !json.success || !json.data) {
         const msg = json.error || 'Failed to save maintenance settings.';
         setFeedback({ type: 'error', text: msg });
-        onNotify?.('error', msg);
-        return;
+        onNotifyRef.current?.('error', msg);
+        return false;
       }
-      setSavedState(json.data);
-      setDraft(json.data);
-      onStatusChanged?.(json.data);
+      const next: MaintenanceModeStatus = json.data;
+      setSavedState(next);
+      setDraft((prev) =>
+        toggleTarget
+          ? {
+              ...prev,
+              websiteEnabled: next.websiteEnabled,
+              creatorEnabled: next.creatorEnabled,
+              updatedAt: next.updatedAt,
+            }
+          : next
+      );
+      onStatusChangedRef.current?.(next);
       setFeedback({ type: 'success', text: successText });
-      onNotify?.('success', successText);
+      onNotifyRef.current?.('success', successText);
+      return true;
     } catch (err: any) {
+      if (seq !== requestSeqRef.current) return false;
       const msg = err?.message || 'Could not save maintenance settings.';
       setFeedback({ type: 'error', text: msg });
-      onNotify?.('error', msg);
+      onNotifyRef.current?.('error', msg);
+      return false;
     } finally {
-      setIsSaving(false);
+      if (seq === requestSeqRef.current) {
+        setIsSaving(false);
+        setSavingToggle(null);
+      }
     }
+  };
+
+  const handleToggleWebsite = async () => {
+    if (isSaving || isLoading) return;
+    const nextEnabled = !savedState.websiteEnabled;
+    await applyUpdate(
+      { websiteEnabled: nextEnabled },
+      nextEnabled
+        ? 'Full Website Maintenance Mode is now ON.'
+        : 'Full Website Maintenance Mode is now OFF.',
+      'website'
+    );
+  };
+
+  const handleToggleCreator = async () => {
+    if (isSaving || isLoading) return;
+    const nextEnabled = !savedState.creatorEnabled;
+    await applyUpdate(
+      { creatorEnabled: nextEnabled },
+      nextEnabled
+        ? 'Bot Creator Only Maintenance Mode is now ON.'
+        : 'Bot Creator Only Maintenance Mode is now OFF.',
+      'creator'
+    );
   };
 
   const handleSave = async () => {
@@ -194,7 +262,7 @@ export const MaintenanceSettings: React.FC<MaintenanceSettingsProps> = ({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={loadMaintenance}
+              onClick={() => void loadMaintenance(true)}
               disabled={isLoading || isSaving}
               className="exec-util-btn px-3 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
@@ -326,23 +394,26 @@ export const MaintenanceSettings: React.FC<MaintenanceSettingsProps> = ({
               <button
                 type="button"
                 role="switch"
-                aria-checked={draft.websiteEnabled}
+                aria-checked={savedState.websiteEnabled}
                 aria-label="Toggle Full Website Maintenance Mode"
                 data-testid="toggle-website-maintenance"
-                onClick={() =>
-                  setDraft((prev) => ({ ...prev, websiteEnabled: !prev.websiteEnabled }))
-                }
-                className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
-                  draft.websiteEnabled
+                disabled={isSaving || isLoading}
+                onClick={() => void handleToggleWebsite()}
+                className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-60 ${
+                  savedState.websiteEnabled
                     ? 'bg-amber-500 border-amber-600'
                     : 'bg-slate-200 border-slate-300'
                 }`}
               >
                 <span
-                  className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
-                    draft.websiteEnabled ? 'translate-x-6' : 'translate-x-1'
+                  className={`inline-flex h-5 w-5 transform items-center justify-center rounded-full bg-white shadow-sm transition-transform ${
+                    savedState.websiteEnabled ? 'translate-x-6' : 'translate-x-1'
                   }`}
-                />
+                >
+                  {savingToggle === 'website' && (
+                    <Loader2 className="w-3 h-3 animate-spin text-amber-600" />
+                  )}
+                </span>
               </button>
             </div>
 
@@ -394,23 +465,26 @@ export const MaintenanceSettings: React.FC<MaintenanceSettingsProps> = ({
               <button
                 type="button"
                 role="switch"
-                aria-checked={draft.creatorEnabled}
+                aria-checked={savedState.creatorEnabled}
                 aria-label="Toggle Bot Creator Maintenance Mode"
                 data-testid="toggle-creator-maintenance"
-                onClick={() =>
-                  setDraft((prev) => ({ ...prev, creatorEnabled: !prev.creatorEnabled }))
-                }
-                className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
-                  draft.creatorEnabled
+                disabled={isSaving || isLoading}
+                onClick={() => void handleToggleCreator()}
+                className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-60 ${
+                  savedState.creatorEnabled
                     ? 'bg-indigo-600 border-indigo-700'
                     : 'bg-slate-200 border-slate-300'
                 }`}
               >
                 <span
-                  className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
-                    draft.creatorEnabled ? 'translate-x-6' : 'translate-x-1'
+                  className={`inline-flex h-5 w-5 transform items-center justify-center rounded-full bg-white shadow-sm transition-transform ${
+                    savedState.creatorEnabled ? 'translate-x-6' : 'translate-x-1'
                   }`}
-                />
+                >
+                  {savingToggle === 'creator' && (
+                    <Loader2 className="w-3 h-3 animate-spin text-indigo-600" />
+                  )}
+                </span>
               </button>
             </div>
 

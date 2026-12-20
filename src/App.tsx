@@ -261,6 +261,17 @@ export default function App() {
     [adminToken]
   );
 
+  const applyMaintenanceStatus = useCallback((next: MaintenanceModeStatus) => {
+    setMaintenance((prev) => {
+      const prevTs = Number(prev?.updatedAt || 0);
+      const nextTs = Number(next?.updatedAt || 0);
+      if (prevTs > 0 && nextTs > 0 && nextTs < prevTs) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
+
   // Fetch live maintenance mode status (non-cached so toggles apply immediately without redeploy)
   const fetchMaintenanceStatus = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -272,12 +283,12 @@ export default function App() {
       if (!res.ok) return;
       const json = await res.json();
       if (json.success && json.data) {
-        setMaintenance(json.data);
+        applyMaintenanceStatus(json.data);
       }
     } catch (err: any) {
       if (err?.name === 'AbortError') return;
     }
-  }, []);
+  }, [applyMaintenanceStatus]);
 
   // Fetch live connection status
   const fetchStatus = useCallback(async (signal?: AbortSignal) => {
@@ -293,13 +304,13 @@ export default function App() {
       if (json.success && json.data) {
         setStatus(json.data);
         if (json.data.maintenance) {
-          setMaintenance(json.data.maintenance);
+          applyMaintenanceStatus(json.data.maintenance);
         }
       }
     } catch (err: any) {
       if (err?.name === 'AbortError') return;
     }
-  }, []);
+  }, [applyMaintenanceStatus]);
 
   // Poll status periodically (every 5 seconds for lightweight footprint)
   useEffect(() => {
@@ -778,7 +789,7 @@ export default function App() {
           onLogout={handleAdminLogout}
           publicStatus={status}
           maintenanceStatus={maintenance}
-          onMaintenanceChanged={(next) => setMaintenance(next)}
+          onMaintenanceChanged={applyMaintenanceStatus}
           onBackToPublic={() => navigateRoute('portal', '/bot')}
         />
       ) : (

@@ -2587,9 +2587,7 @@ export class SupabaseHybridVault {
         const authRes = accAuthFailed ? accRes : srvRes;
         probeErr = new Error(authRes?.errorText || `Supabase REST HTTP ${authRes?.status}`);
       } else if (missingTable) {
-        // Sessions-only NEW Supabase project compatibility:
-        // If alix_bot_accounts_vault and alix_cluster_servers were intentionally omitted
-        // (NEW_SUPABASE_SETUP.sql), verify alix_wa_sessions directly before flagging setup needed.
+        // Verify alix_wa_sessions directly before flagging setup needed (supports sessions-only schemas).
         let sessionsReady = false;
         try {
           this.ioMetrics.dbReads += 1;
@@ -2619,7 +2617,7 @@ export class SupabaseHybridVault {
         } else if (!probeErr) {
           this.needsSqlSetup = true;
           probeErr = new Error(
-            accRes?.errorText || srvRes?.errorText || 'Supabase tables missing — run NEW_SUPABASE_SETUP.sql or supabase_schema.sql.'
+            accRes?.errorText || srvRes?.errorText || 'Supabase tables missing — run supabase_schema.sql.'
           );
         }
       } else {

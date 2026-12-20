@@ -105,13 +105,6 @@ import {
   parseMaintenanceStateFromSettings,
   serializeMaintenanceStateToSettings,
 } from './maintenanceMode.ts';
-import {
-  executeSessionMigration,
-  getLastSessionMigrationReport,
-  getSessionMigrationEnvStatus,
-  isSessionMigrationRunning,
-  sanitizeMigrationMode,
-} from './supabaseSessionMigration.ts';
 
 export const apiRouter = Router();
 
@@ -4969,52 +4962,6 @@ const handleAdminUpdateMaintenance = async (req: Request, res: Response) => {
 
 apiRouter.post('/admin/maintenance', requireAdminAuth, handleAdminUpdateMaintenance);
 apiRouter.put('/admin/maintenance', requireAdminAuth, handleAdminUpdateMaintenance);
-
-// Admin-only WhatsApp Session Migration (OLD -> NEW Supabase via server env vars only; zero secrets exposed)
-apiRouter.get('/admin/supabase/migration/status', requireAdminAuth, (_req: Request, res: Response) => {
-  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-  return res.json({
-    success: true,
-    data: {
-      env: getSessionMigrationEnvStatus(process.env),
-      running: isSessionMigrationRunning(),
-      lastReport: getLastSessionMigrationReport(),
-    },
-  });
-});
-
-apiRouter.post('/admin/supabase/migration/run', requireAdminAuth, async (req: Request, res: Response) => {
-  const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
-  const body = req.body && typeof req.body === 'object' ? req.body : {};
-  try {
-    const mode = sanitizeMigrationMode(body.mode);
-    const report = await executeSessionMigration({
-      mode,
-      dryRun: Boolean(body.dryRun),
-      reEncryptForNew: Boolean(body.reEncryptForNew),
-      batchSize: body.batchSize,
-      delayMs: body.delayMs,
-      allScopes: Boolean(body.allScopes),
-      includeFallback: body.includeFallback !== false,
-      env: process.env,
-    });
-
-    botDb.logAudit(
-      'SUPABASE_SESSION_MIGRATION',
-      `mode=${report.mode}, dryRun=${report.dryRun}, source=${report.sourceCount}, uploaded=${report.uploaded}, failed=${report.failedCount}, ok=${report.ok}`,
-      ip
-    );
-
-    return res.json({ success: true, data: report });
-  } catch (err: any) {
-    const statusCode = Number(err?.statusCode) || 500;
-    const msg = String(err?.message || 'Session migration failed.')
-      .replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, 'postgresql://[REDACTED]')
-      .replace(/sb_(?:secret|publishable)_[a-zA-Z0-9_-]+/gi, '[REDACTED_KEY]')
-      .replace(/eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+/g, '[REDACTED_JWT]');
-    return res.status(statusCode).json({ success: false, error: msg });
-  }
-});
 
 // Update bot settings (supports single key-value or batch dictionary)
 apiRouter.put('/admin/settings', requireAdminAuth, async (req: Request, res: Response) => {
