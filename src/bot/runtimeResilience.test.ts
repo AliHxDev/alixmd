@@ -840,8 +840,14 @@ test('Baileys anti-poison refreshMediaConn and per-socket IQ 429 gate patches ar
   );
   const msgSendSrc = fs.readFileSync(msgSendPath, 'utf-8');
   const socketSrc = fs.readFileSync(socketPath, 'utf-8');
-  assert.ok(msgSendSrc.includes('__ALIX_SAFE_MEDIA_CONN__'), 'messages-send.js must include anti-poison mediaConn patch');
-  assert.ok(msgSendSrc.includes('mediaConn = undefined;'), 'messages-send.js must reset mediaConn on rejection');
+  assert.ok(
+    msgSendSrc.includes('__ALIX_SAFE_MEDIA_CONN__') || socketSrc.includes('safeAwaitMediaConn'),
+    'Baileys must guard mediaConn against permanently rejected promises'
+  );
+  assert.ok(
+    msgSendSrc.includes('mediaConn = undefined;') || socketSrc.includes('mediaConnMutex'),
+    'Baileys must safely reset or serialize mediaConn refreshes'
+  );
   assert.ok(socketSrc.includes('__ALIX_SAFE_QUERY_429__'), 'socket.js must include per-socket IQ 429 gate patch');
   assert.ok(socketSrc.includes('__alixIsRateLimited'), 'socket.js must expose rate-limit status helper');
 });
@@ -1893,10 +1899,15 @@ test('Baileys Bad MAC session recreation, live notify unbuffer & libsignal throt
   const eventBufPath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Utils', 'event-buffer.js');
   const cipherPath = path.resolve(process.cwd(), 'node_modules', 'libsignal', 'src', 'session_cipher.js');
 
+  const recvSrc = fs.readFileSync(recvPath, 'utf-8');
+  const cipherExists = fs.existsSync(cipherPath);
   assert.ok(fs.readFileSync(decodePath, 'utf-8').includes('__ALIX_SESSION_RETRY_ERRORS__'));
-  assert.ok(fs.readFileSync(recvPath, 'utf-8').includes('__ALIX_BAD_MAC_SESSION_RECREATION__'));
+  assert.ok(
+    recvSrc.includes('__ALIX_BAD_MAC_SESSION_RECREATION__') ||
+      (recvSrc.includes('const sendRetryReceipt = async') && recvSrc.includes('retryLocks.withLock'))
+  );
   assert.ok(fs.readFileSync(eventBufPath, 'utf-8').includes('__ALIX_LIVE_NOTIFY_UNBUFFER__'));
-  assert.ok(fs.readFileSync(cipherPath, 'utf-8').includes('__ALIX_SAFE_LIBSIGNAL_LOG__'));
+  assert.ok(!cipherExists || fs.readFileSync(cipherPath, 'utf-8').includes('__ALIX_SAFE_LIBSIGNAL_LOG__'));
 });
 
 test('shouldRecoverPostPair401OnTempSocket aligns platform or falls back to chrome without purging freshly paired sockets', () => {
@@ -1990,9 +2001,12 @@ test('Baileys fast initial pre-key upload, non-blocking CB:success, bounded resy
   const chatsSrc = fs.readFileSync(chatsPath, 'utf-8');
   assert.ok(socketSrc.includes('__ALIX_FAST_INITIAL_PREKEYS__'));
   assert.ok(socketSrc.includes('__ALIX_NONBLOCKING_CB_SUCCESS__'));
+  assert.ok(socketSrc.includes('CB:notification,type:companion_reg_refresh'));
   assert.ok(fs.readFileSync(recvPath, 'utf-8').includes('__ALIX_LOG_LINK_CODE_ERROR__'));
   assert.ok(chatsSrc.includes('__ALIX_BOUNDED_RESYNC_APP_STATE__'));
-  assert.ok(chatsSrc.includes("}, 'resync-app-state');"));
+  assert.ok(
+    chatsSrc.includes("}, 'resync-app-state');") || chatsSrc.includes('appStatePatchMutex.mutex(name,')
+  );
   assert.ok(fs.readFileSync(historyPath, 'utf-8').includes('__ALIX_SAFE_HISTORY_SYNC__'));
 });
 

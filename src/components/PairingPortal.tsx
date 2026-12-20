@@ -434,6 +434,34 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
         const matched = detectCompletedPairingEvent(snap, activePairAttempt);
         if (matched && !cancelled) {
           completePairingSuccess(matched);
+          return;
+        }
+        const diag = snap?.pairingDiagnostic;
+        if (diag && !cancelled) {
+          if (diag.stage === 'code_entered') {
+            setPairStatusNote(diag.message || 'Code entered on phone — completing WhatsApp handshake…');
+          } else if (diag.stage === 'paired') {
+            setPairStatusNote(diag.message || 'WhatsApp verified — syncing session…');
+          } else if (
+            diag.stage === 'companion_finish_error' ||
+            diag.stage === 'stream_error' ||
+            diag.stage === 'failure' ||
+            diag.stage === 'timeout_after_code_entry'
+          ) {
+            if (pairCountdownRef.current) {
+              clearInterval(pairCountdownRef.current);
+              pairCountdownRef.current = null;
+            }
+            const errText =
+              diag.message ||
+              `WhatsApp rejected linking${diag.code ? ` (code ${diag.code})` : ''}. Please try QR scan or generate a fresh code.`;
+            setActivePairAttempt(null);
+            setPairCode('');
+            setPairTimerLabel('Linking failed');
+            setPairStatusNote(errText);
+            logActivity(errText, 'error');
+            showToast(errText, 'error');
+          }
         }
       } catch {
         // Retry on next poll tick

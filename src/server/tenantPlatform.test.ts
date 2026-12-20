@@ -1337,7 +1337,7 @@ test('Public tenant QR pairing endpoint, status?qr=1 polling, and wizard presetK
   }
 });
 
-test('resolvePairingHandshakeMode uses Android / SMBAndroid Companion for pairing codes so .vv works natively while keeping login sync active', async () => {
+test('resolvePairingHandshakeMode uses canonical Chrome Web for Simple WhatsApp pairing codes (preventing "Logging in..." -> "Couldn\'t link") while keeping SMB_ANDROID for Business', async () => {
   const {
     resolvePairingHandshakeMode,
     resolvePairingCompanionMode,
@@ -1346,10 +1346,10 @@ test('resolvePairingHandshakeMode uses Android / SMBAndroid Companion for pairin
     shouldFireInitQueriesForCreds,
     shouldSyncBotHistoryMessage,
   } = await import('./whatsapp.ts');
-  assert.equal(resolvePairingHandshakeMode('android'), 'android');
+  assert.equal(resolvePairingHandshakeMode('android'), 'chrome');
   assert.equal(resolvePairingHandshakeMode('smb_android'), 'smb_android');
   assert.equal(resolvePairingHandshakeMode('business'), 'smb_android');
-  assert.equal(resolvePairingHandshakeMode(undefined), 'android');
+  assert.equal(resolvePairingHandshakeMode(undefined), 'chrome');
   assert.equal(resolvePairingHandshakeMode('chrome'), 'chrome');
 
   assert.equal(resolvePairingCompanionMode('android'), 'android');
@@ -2464,11 +2464,16 @@ test('Baileys pairing patches emit webInfo for SMB_ANDROID/ANDROID, canonical CH
 
   // Guard against Invalid buffer crash on non-primary_hello link_code_companion_reg notifications
   const recvSrc = fs.readFileSync(recvPath, 'utf-8');
-  assert.ok(recvSrc.includes('__ALIX_SAFE_LINK_CODE_REG__'));
+  assert.ok(
+    recvSrc.includes('__ALIX_SAFE_LINK_CODE_REG__') ||
+      recvSrc.includes("if (linkCodeCompanionReg?.attrs.stage !== 'primary_hello')")
+  );
   assert.ok(recvSrc.includes('__ALIX_LOG_LINK_CODE_ERROR__'));
 
   const socketPath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'socket.js');
-  assert.ok(fs.readFileSync(socketPath, 'utf-8').includes('__ALIX_FAST_INITIAL_PREKEYS__'));
+  const socketSrc = fs.readFileSync(socketPath, 'utf-8');
+  assert.ok(socketSrc.includes('__ALIX_FAST_INITIAL_PREKEYS__'));
+  assert.ok(socketSrc.includes('CB:notification,type:companion_reg_refresh'));
 });
 
 test('WhatsApp Business pairing helpers accurately detect business profiles, align creds.platform, and preserve sessions across 515/516/isNewLogin closes', async () => {

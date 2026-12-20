@@ -153,8 +153,8 @@ const messagesSendPath = path.resolve(
 
 if (fs.existsSync(messagesSendPath)) {
   let msgSendSrc = fs.readFileSync(messagesSendPath, 'utf-8');
-  if (msgSendSrc.includes('__ALIX_SAFE_MEDIA_CONN__')) {
-    console.log('[patch-baileys-smb] Baileys safe refreshMediaConn patch already applied.');
+  if (msgSendSrc.includes('__ALIX_SAFE_MEDIA_CONN__') || !msgSendSrc.includes('const refreshMediaConn')) {
+    console.log('[patch-baileys-smb] Baileys safe refreshMediaConn handled natively (v7.2+ base socket mutex).');
   } else {
     const oldRefreshMediaConn = `    const refreshMediaConn = async (forceGet = false) => {
         const media = await mediaConn;
@@ -439,8 +439,11 @@ const messagesRecvPath = path.resolve(
 
 if (fs.existsSync(messagesRecvPath)) {
   let recvSrc = fs.readFileSync(messagesRecvPath, 'utf-8');
-  if (recvSrc.includes('__ALIX_SAFE_LINK_CODE_REG__')) {
-    console.log('[patch-baileys-smb] Baileys safe link_code_companion_reg guard already applied.');
+  if (
+    recvSrc.includes('__ALIX_SAFE_LINK_CODE_REG__') ||
+    recvSrc.includes("if (linkCodeCompanionReg?.attrs.stage !== 'primary_hello')")
+  ) {
+    console.log('[patch-baileys-smb] Baileys safe link_code_companion_reg guard already present (native in v7.2+).');
   } else {
     const oldLinkCodeBlock = `            case 'link_code_companion_reg':
                 const linkCodeCompanionReg = getBinaryNodeChild(node, 'link_code_companion_reg');
@@ -531,8 +534,11 @@ export const DECRYPTION_RETRY_CONFIG = {
 //    include fresh <keys> + MAC error code so WhatsApp renegotiates a clean ratchet in 1 retry.
 if (fs.existsSync(messagesRecvPath)) {
   let recvSrc2 = fs.readFileSync(messagesRecvPath, 'utf-8');
-  if (recvSrc2.includes('__ALIX_BAD_MAC_SESSION_RECREATION__')) {
-    console.log('[patch-baileys-smb] Baileys Bad MAC session recreation patch already applied.');
+  if (
+    recvSrc2.includes('__ALIX_BAD_MAC_SESSION_RECREATION__') ||
+    recvSrc2.includes('const sendRetryReceipt = async')
+  ) {
+    console.log('[patch-baileys-smb] Baileys retry session isolation handled natively (v7.2+ sendRetryReceipt).');
   } else {
     const oldSendRetryHeader = `    const sendRetryRequest = async (node, forceIncludeKeys = false) => {`;
     const newSendRetryHeader = `    const sendRetryRequest = async (node, forceIncludeKeys = false, errorCodeOverride = undefined) => {`;
@@ -766,10 +772,42 @@ if (fs.existsSync(eventBufferPath)) {
             return ev.emit('event', { [event]: evData });
         },`;
 
+    const oldEmitBlockV72 = `            if (isBuffering && (event === 'agent.update' || event === 'chat-assignment.update')) {
+                assignmentEvents.push({ [event]: evData });
+                return true;
+            }
+            if (isBuffering && BUFFERABLE_EVENT_SET.has(event)) {
+                append(data, historyCache, pendingChatUpdates, absorbedMessageChanges, recoveredMessages, event, evData, logger);
+                return true;
+            }
+            return ev.emit('event', { [event]: evData });
+        },`;
+
+    const newEmitBlockV72 = `            // __ALIX_LIVE_NOTIFY_UNBUFFER__
+            // Never queue live 'notify' messages inside Baileys' 30s initial-sync buffer
+            // so freshly paired bots execute commands immediately without buffering stalls.
+            if (event === 'messages.upsert' && evData?.type === 'notify') {
+                return ev.emit('event', { [event]: evData });
+            }
+            if (isBuffering && (event === 'agent.update' || event === 'chat-assignment.update')) {
+                assignmentEvents.push({ [event]: evData });
+                return true;
+            }
+            if (isBuffering && BUFFERABLE_EVENT_SET.has(event)) {
+                append(data, historyCache, pendingChatUpdates, absorbedMessageChanges, recoveredMessages, event, evData, logger);
+                return true;
+            }
+            return ev.emit('event', { [event]: evData });
+        },`;
+
     if (evBufSrc.includes(oldEmitBlock)) {
       evBufSrc = evBufSrc.replace(oldEmitBlock, newEmitBlock);
       fs.writeFileSync(eventBufferPath, evBufSrc, 'utf-8');
       console.log('[patch-baileys-smb] Applied Baileys event-buffer live notify bypass patch.');
+    } else if (evBufSrc.includes(oldEmitBlockV72)) {
+      evBufSrc = evBufSrc.replace(oldEmitBlockV72, newEmitBlockV72);
+      fs.writeFileSync(eventBufferPath, evBufSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys v7.2+ event-buffer live notify bypass patch.');
     } else {
       console.warn('[patch-baileys-smb] Expected event-buffer.js emit() pattern not found; skipping.');
     }
@@ -1034,12 +1072,30 @@ if (fs.existsSync(chatsPath)) {
     const oldResyncTxKey = `        }, authState?.creds?.me?.id || 'resync-app-state');`;
     const newResyncTxKey = `        }, 'resync-app-state');`;
 
+    const oldAppStateQueryV72 = `    const appStateQuery = async (collection) => {
+        const reply = await query({
+            tag: 'iq',
+            attrs: { to: S_WHATSAPP_NET, xmlns: 'w:sync:app:state', type: 'set' },
+            content: [{ tag: 'sync', attrs: {}, content: [collection] }]
+        });`;
+    const newAppStateQueryV72 = `    const appStateQuery = async (collection) => {
+        // __ALIX_BOUNDED_RESYNC_APP_STATE__
+        const reply = await query({
+            tag: 'iq',
+            attrs: { to: S_WHATSAPP_NET, xmlns: 'w:sync:app:state', type: 'set' },
+            content: [{ tag: 'sync', attrs: {}, content: [collection] }]
+        }, 12000);`;
+
     if (chatsSrc.includes(oldResyncQuery) && chatsSrc.includes(oldResyncTxKey)) {
       chatsSrc = chatsSrc
         .replace(oldResyncQuery, newResyncQuery)
         .replace(oldResyncTxKey, newResyncTxKey);
       fs.writeFileSync(chatsPath, chatsSrc, 'utf-8');
       console.log('[patch-baileys-smb] Applied Baileys bounded resyncAppState (12s) & isolated mutex patch.');
+    } else if (chatsSrc.includes(oldAppStateQueryV72)) {
+      chatsSrc = chatsSrc.replace(oldAppStateQueryV72, newAppStateQueryV72);
+      fs.writeFileSync(chatsPath, chatsSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys v7.2+ bounded appStateQuery (12s) patch.');
     } else {
       console.warn('[patch-baileys-smb] Expected chats.js resyncAppState pattern not found; skipping.');
     }
@@ -1105,10 +1161,56 @@ if (fs.existsSync(historyPath)) {
     }
 };`;
 
+    const oldHistoryFnV72 = `export const downloadAndProcessHistorySyncNotification = async (msg, options, logger, host) => {
+    let historyMsg;
+    if (msg.initialHistBootstrapInlinePayload) {
+        historyMsg = proto.HistorySync.decode(await inflatePromise(msg.initialHistBootstrapInlinePayload));
+    }
+    else {
+        historyMsg = await downloadHistory(msg, options, host);
+    }
+    return processHistoryMessage(historyMsg, logger);
+};`;
+    const newHistoryFnV72 = `export const downloadAndProcessHistorySyncNotification = async (msg, options, logger, host) => {
+    // __ALIX_SAFE_HISTORY_SYNC__
+    try {
+        let historyMsg;
+        if (msg?.initialHistBootstrapInlinePayload) {
+            historyMsg = proto.HistorySync.decode(await inflatePromise(msg.initialHistBootstrapInlinePayload));
+        }
+        else {
+            historyMsg = await Promise.race([
+                downloadHistory(msg, options, host),
+                new Promise((_, reject) => {
+                    const __t = setTimeout(() => reject(new Error('history_sync_download_timeout')), 10000);
+                    if (typeof __t?.unref === 'function') __t.unref();
+                })
+            ]);
+        }
+        return processHistoryMessage(historyMsg, logger);
+    }
+    catch (err) {
+        logger?.warn?.({ err: err?.message, syncType: msg?.syncType }, 'history sync skipped after timeout/error to keep login responsive');
+        return {
+            chats: [],
+            contacts: [],
+            messages: [],
+            lidPnMappings: [],
+            pastParticipants: [],
+            syncType: msg?.syncType,
+            progress: msg?.progress
+        };
+    }
+};`;
+
     if (historySrc.includes(oldHistoryFn)) {
       historySrc = historySrc.replace(oldHistoryFn, newHistoryFn);
       fs.writeFileSync(historyPath, historySrc, 'utf-8');
       console.log('[patch-baileys-smb] Applied Baileys safe bounded history sync (10s) patch.');
+    } else if (historySrc.includes(oldHistoryFnV72)) {
+      historySrc = historySrc.replace(oldHistoryFnV72, newHistoryFnV72);
+      fs.writeFileSync(historyPath, historySrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys v7.2+ safe bounded history sync (10s) patch.');
     } else {
       console.warn('[patch-baileys-smb] Expected history.js downloadAndProcessHistorySyncNotification pattern not found; skipping.');
     }

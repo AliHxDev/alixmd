@@ -616,6 +616,10 @@ apiRouter.get('/pairing/status', async (req: Request, res: Response) => {
     }
   }
 
+  const rawDiag = reqPhone ? whatsappService.getPairingDiagnostic(reqPhone) : null;
+  const pairingDiagnostic =
+    rawDiag && (!threshold || rawDiag.updatedAt >= threshold) ? rawDiag : null;
+
   res.json({
     success: true,
     data: {
@@ -626,6 +630,7 @@ apiRouter.get('/pairing/status', async (req: Request, res: Response) => {
       matched,
       matchedMethod: matched ? matchedMethod : null,
       matchedAt,
+      pairingDiagnostic,
     },
   });
 });
