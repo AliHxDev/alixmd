@@ -165,11 +165,13 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
           h?.connected && h?.tablesReady
             ? 'Supabase Connected.'
             : h?.needsSqlSetup
-            ? 'Supabase Connected — run the SQL schema below once in Supabase SQL Editor.'
+            ? 'Supabase tables missing — run the SQL schema below once in Supabase SQL Editor.'
+            : h?.lastError
+            ? `Supabase Not Connected: ${h.lastError}`
             : 'Supabase Not Connected.',
       });
-    } catch {
-      setFeedback({ type: 'error', text: 'Supabase Not Connected.' });
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Supabase Not Connected.' });
     } finally {
       setIsTesting(false);
     }
@@ -328,6 +330,23 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
           )}
         </div>
       </div>
+
+      {/* Inline connection diagnostic when configured but not connected */}
+      {!isLoading && !isReady && (config?.configured || needsSql) && health?.lastError && (
+        <div
+          role="alert"
+          className={`px-3 py-2.5 rounded-xl border text-xs font-semibold flex items-start gap-2 ${
+            needsSql
+              ? 'bg-amber-50 border-amber-200 text-amber-900'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}
+        >
+          <AlertCircle
+            className={`w-4 h-4 shrink-0 mt-0.5 ${needsSql ? 'text-amber-600' : 'text-rose-600'}`}
+          />
+          <span className="break-words min-w-0 leading-relaxed">{health.lastError}</span>
+        </div>
+      )}
 
       {/* Live Metrics Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">

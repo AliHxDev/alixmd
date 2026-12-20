@@ -971,4 +971,139 @@ test('testConnection reports needsSqlSetup when alix_cluster_servers table is mi
   assert.equal(status.connected, true);
 });
 
+test('buildSupabaseRestHeaders omits Authorization Bearer for sb_secret_/sb_publishable_ keys and preserves it for legacy JWT keys', async () => {
+  const {
+    isModernSupabaseApiKey,
+    buildSupabaseRestHeaders,
+    normalizeSupabaseRestUrl,
+    formatSupabaseRestError,
+    sanitizeSupabaseError,
+  } = await import('./supabaseVault');
+
+  assert.equal(isModernSupabaseApiKey('sb_secret_abc123XYZ'), true);
+  assert.equal(isModernSupabaseApiKey('Bearer sb_secret_abc123XYZ'), true);
+  assert.equal(isModernSupabaseApiKey('sb_publishable_abc123XYZ'), true);
+  assert.equal(isModernSupabaseApiKey('eyJhbGciOiJIUzI1NiJ9.payload.sig'), false);
+
+  const secretHeaders = buildSupabaseRestHeaders('Bearer sb_secret_live_key_999', {
+    Prefer: 'count=exact',
+  });
+  assert.equal(secretHeaders.apikey, 'sb_secret_live_key_999');
+  assert.equal(secretHeaders.Authorization, undefined);
+  assert.equal(secretHeaders.Prefer, 'count=exact');
+  assert.equal(secretHeaders['Content-Type'], 'application/json');
+
+  const headHeaders = buildSupabaseRestHeaders(
+    'sb_secret_live_key_999',
+    { Prefer: 'count=exact' },
+    { includeContentType: false }
+  );
+  assert.equal(headHeaders.apikey, 'sb_secret_live_key_999');
+  assert.equal(headHeaders.Authorization, undefined);
+  assert.equal(headHeaders['Content-Type'], undefined);
+
+  const jwtHeaders = buildSupabaseRestHeaders('eyJhbGciOiJIUzI1NiJ9.payload.sig');
+  assert.equal(jwtHeaders.apikey, 'eyJhbGciOiJIUzI1NiJ9.payload.sig');
+  assert.equal(jwtHeaders.Authorization, 'Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig');
+
+  // Truncated URL ending with trailing dot must be rejected
+  assert.equal(normalizeSupabaseRestUrl('https://nauasxbszrwbrdoyveib.supabase.'), null);
+  assert.equal(
+    normalizeSupabaseRestUrl('https://nauasxbszrwbrdoyveib.supabase.co/'),
+    'https://nauasxbszrwbrdoyveib.supabase.co'
+  );
+
+  // Error formatting & redaction
+  const pubErr = formatSupabaseRestError(401, '{"message":"Invalid API key"}', 'sb_publishable_secret123');
+  assert.equal(pubErr.includes('Publishable key'), true);
+  assert.equal(pubErr.includes('sb_publishable_secret123'), false);
+
+  const authErr = formatSupabaseRestError(
+    401,
+    '{"message":"Invalid API key","hint":"Use sb_secret_abcDEF123"}',
+    'sb_secret_abcDEF123'
+  );
+  assert.equal(authErr.includes('HTTP 401 Unauthorized'), true);
+  assert.equal(authErr.includes('Invalid API key'), true);
+  assert.equal(authErr.includes('sb_secret_abcDEF123'), false);
+
+  assert.equal(
+    sanitizeSupabaseError('leak sb_publishable_xyz987 and sb_secret_uvw654').includes('xyz987'),
+    false
+  );
+  assert.equal(
+    sanitizeSupabaseError('leak sb_publishable_xyz987 and sb_secret_uvw654').includes('uvw654'),
+    false
+  );
+});
+
+test('SupabaseHybridVault.testConnection omits Authorization header on real fetch for sb_secret_ keys and detects HTML 404 vs PGRST205', async () => {
+  const originalFetch = globalThis.fetch;
+  const capturedCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+
+  try {
+    globalThis.fetch = (async (input: any, init?: RequestInit) => {
+      const headers = (init?.headers || {}) as Record<string, string>;
+      capturedCalls.push({ url: String(input), headers });
+      return new Response(JSON.stringify([{ user_count: 5 }]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const svc = new SupabaseHybridVault();
+    const res = await svc.testConnection({
+      SUPABASE_URL: 'https://test-modern-key.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_real_format_test_key_1234',
+    } as unknown as NodeJS.ProcessEnv);
+
+    assert.equal(res.connected, true);
+    assert.equal(res.tablesReady, true);
+    assert.equal(capturedCalls.length, 2);
+    for (const call of capturedCalls) {
+      assert.equal(call.headers.apikey, 'sb_secret_real_format_test_key_1234');
+      assert.equal(call.headers.Authorization, undefined);
+    }
+
+    // HTML 404 page should NOT be misclassified as missing PostgREST table (needsSqlSetup=false)
+    globalThis.fetch = (async () => {
+      return new Response('<!DOCTYPE html><html><body>Not Found</body></html>', {
+        status: 404,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }) as typeof fetch;
+
+    const svcHtml = new SupabaseHybridVault();
+    const htmlRes = await svcHtml.testConnection({
+      SUPABASE_URL: 'https://wrong-path.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_real_format_test_key_1234',
+    } as unknown as NodeJS.ProcessEnv);
+    assert.equal(htmlRes.connected, false);
+    assert.equal(htmlRes.needsSqlSetup, false);
+    assert.ok(htmlRes.lastError);
+
+    // JSON PGRST205 404 MUST set needsSqlSetup=true
+    globalThis.fetch = (async () => {
+      return new Response(
+        JSON.stringify({ code: 'PGRST205', message: "Could not find the table 'public.alix_bot_accounts_vault' in the schema cache" }),
+        {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        }
+      );
+    }) as typeof fetch;
+
+    const svcMissing = new SupabaseHybridVault();
+    const missingRes = await svcMissing.testConnection({
+      SUPABASE_URL: 'https://fresh-proj.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_real_format_test_key_1234',
+    } as unknown as NodeJS.ProcessEnv);
+    assert.equal(missingRes.connected, false);
+    assert.equal(missingRes.needsSqlSetup, true);
+    assert.equal(missingRes.tablesReady, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 

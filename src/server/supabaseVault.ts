@@ -227,7 +227,11 @@ export function normalizeSupabaseRestUrl(raw: string | undefined | null): string
   try {
     const parsed = new URL(clean);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-    if (!parsed.hostname || (!parsed.hostname.includes('.') && parsed.hostname !== 'localhost')) {
+    if (
+      !parsed.hostname ||
+      parsed.hostname.endsWith('.') ||
+      (!parsed.hostname.includes('.') && parsed.hostname !== 'localhost')
+    ) {
       return null;
     }
     const cleanPath = parsed.pathname
@@ -246,6 +250,92 @@ export function normalizeSupabaseApiKey(raw: string | undefined | null): string 
   return clean || null;
 }
 
+/**
+ * Supabase's modern API keys (`sb_secret_...` / `sb_publishable_...`) are opaque tokens,
+ * NOT JWTs. Passing them in `Authorization: Bearer` triggers HTTP 401 / invalid JWT errors.
+ */
+export function isModernSupabaseApiKey(apiKey: string | null | undefined): boolean {
+  const clean = normalizeSupabaseApiKey(apiKey);
+  return Boolean(clean && /^sb_(secret|publishable)_/i.test(clean));
+}
+
+export function buildSupabaseRestHeaders(
+  apiKey: string,
+  extraHeaders?: HeadersInit,
+  options?: { includeContentType?: boolean }
+): Record<string, string> {
+  const cleanKey = normalizeSupabaseApiKey(apiKey) || apiKey.trim();
+  const headers: Record<string, string> = {
+    apikey: cleanKey,
+  };
+  if (options?.includeContentType !== false) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (!isModernSupabaseApiKey(cleanKey)) {
+    headers.Authorization = `Bearer ${cleanKey}`;
+  }
+  if (extraHeaders) {
+    if (extraHeaders instanceof Headers) {
+      extraHeaders.forEach((value, key) => {
+        headers[key] = value;
+      });
+    } else if (Array.isArray(extraHeaders)) {
+      for (const [key, value] of extraHeaders) {
+        headers[key] = value;
+      }
+    } else {
+      Object.assign(headers, extraHeaders);
+    }
+  }
+  return headers;
+}
+
+export function formatSupabaseRestError(
+  status: number,
+  rawBody: string,
+  apiKey?: string | null
+): string {
+  const cleanKey = normalizeSupabaseApiKey(apiKey);
+  const trimmed = String(rawBody || '').trim();
+  let detail = '';
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const parts = [parsed?.message, parsed?.error_description, parsed?.hint]
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .map((v) => v.trim());
+      if (parts.length > 0) {
+        detail = parts.join(' — ');
+      }
+    } catch {
+      if (!/^<!doctype|<html/i.test(trimmed)) {
+        detail = trimmed;
+      }
+    }
+  }
+
+  if (status === 401 && cleanKey && /^sb_publishable_/i.test(cleanKey)) {
+    return sanitizeSupabaseError(
+      'HTTP 401: Publishable key cannot access admin tables — paste your Supabase Secret key (sb_secret_...) or legacy service_role key.'
+    );
+  }
+  if (status === 401) {
+    return sanitizeSupabaseError(
+      detail
+        ? `HTTP 401 Unauthorized: ${detail}`
+        : 'HTTP 401 Unauthorized: Verify your Supabase Secret (sb_secret_...) or legacy service_role API key.'
+    );
+  }
+  if (status === 403) {
+    return sanitizeSupabaseError(
+      detail
+        ? `HTTP 403 Forbidden: ${detail}`
+        : 'HTTP 403 Forbidden: Use the Secret (sb_secret_...) or service_role key with full server access.'
+    );
+  }
+  return sanitizeSupabaseError(detail || `Supabase REST HTTP ${status}`);
+}
+
 export function isLikelySupabasePostgresUrl(raw: string | undefined | null): boolean {
   const clean = stripQuotes(raw);
   if (!/^postgres(?:ql)?:\/\//i.test(clean)) return false;
@@ -262,7 +352,7 @@ export function sanitizeSupabaseError(err: unknown): string {
   return raw
     .replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, 'postgresql://[REDACTED]')
     .replace(/eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+/g, '[REDACTED_JWT]')
-    .replace(/sb_secret_[a-zA-Z0-9_-]+/g, '[REDACTED_KEY]')
+    .replace(/sb_(?:secret|publishable)_[a-zA-Z0-9_-]+/gi, '[REDACTED_KEY]')
     .slice(0, 220);
 }
 
@@ -515,7 +605,25 @@ export function validateAndSaveRuntimeSupabaseConfig(
   const rawUrl = stripQuotes(input.supabaseUrl ?? existing?.restUrl ?? '');
   const cleanUrl = rawUrl.replace(/\/+$/, '');
   const incomingKey = normalizeSupabaseApiKey(input.apiKey ?? '') || '';
-  const cleanKey = incomingKey || normalizeSupabaseApiKey(existing?.serviceRoleKey ?? '') || '';
+  const envRestUrl = normalizeSupabaseRestUrl(
+    process.env.SUPABASE_URL ||
+      process.env.NEXT_PUBLIC_SUPABASE_URL ||
+      process.env.VITE_SUPABASE_URL ||
+      process.env.SUPABASE_PROJECT_URL ||
+      process.env.SUPABASE_REST_URL
+  );
+  const envApiKey = normalizeSupabaseApiKey(
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_SERVICE_KEY ||
+      process.env.SUPABASE_SECRET_KEY ||
+      process.env.SUPABASE_KEY ||
+      process.env.SUPABASE_API_KEY
+  );
+  const normalizedIncomingUrl = cleanUrl ? normalizeSupabaseRestUrl(cleanUrl) : null;
+  const matchingEnvKey =
+    envRestUrl && envApiKey && normalizedIncomingUrl === envRestUrl ? envApiKey : '';
+  const cleanKey =
+    incomingKey || normalizeSupabaseApiKey(existing?.serviceRoleKey ?? '') || matchingEnvKey || '';
   const rawDb =
     input.dbUrl !== undefined ? stripQuotes(input.dbUrl || '') : stripQuotes(existing?.dbUrl || '');
   const cleanScope = sanitizeScopeName(input.scope ?? existing?.scope ?? process.env.SUPABASE_BACKUP_SCOPE);
@@ -1085,13 +1193,8 @@ export class SupabaseHybridVault {
       try {
         const res = await fetch(url, {
           ...init,
-          headers: {
-            apikey: cfg.serviceRoleKey,
-            Authorization: `Bearer ${cfg.serviceRoleKey}`,
-            'Content-Type': 'application/json',
-            ...(init?.headers || {}),
-          },
-          signal: AbortSignal.timeout(4_500),
+          headers: buildSupabaseRestHeaders(cfg.serviceRoleKey, init?.headers),
+          signal: AbortSignal.timeout(8_000),
         });
         const text = await res.text().catch(() => '');
         if (!res.ok) {
@@ -1099,15 +1202,16 @@ export class SupabaseHybridVault {
             await new Promise((r) => setTimeout(r, 150));
             continue;
           }
+          const isHtml = /^<!doctype|<html/i.test(text.trim());
           const missingTable =
-            res.status === 404 ||
+            (res.status === 404 && !isHtml) ||
             /relation .* does not exist|PGRST205|Could not find the table/i.test(text);
           return {
             ok: false,
             status: res.status,
             data: null,
             missingTable,
-            errorText: text.slice(0, 180),
+            errorText: formatSupabaseRestError(res.status, text, cfg.serviceRoleKey),
           };
         }
         let parsed: any = null;
@@ -1828,11 +1932,11 @@ export class SupabaseHybridVault {
         const url = `${cfg.restUrl}/rest/v1/alix_wa_sessions?scope=eq.${encodeURIComponent(cfg.scope)}&select=phone`;
         const res = await fetch(url, {
           method: 'HEAD',
-          headers: {
-            apikey: cfg.serviceRoleKey,
-            Authorization: `Bearer ${cfg.serviceRoleKey}`,
-            Prefer: 'count=exact',
-          },
+          headers: buildSupabaseRestHeaders(
+            cfg.serviceRoleKey,
+            { Prefer: 'count=exact' },
+            { includeContentType: false }
+          ),
           signal: AbortSignal.timeout(8000),
         });
         const range = res.headers.get('content-range') || '';
