@@ -71,8 +71,14 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
           setShowSql(true);
         }
       }
-    } catch {
-      // ignore transient load error
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      setFeedback({
+        type: 'error',
+        text: /failed to fetch|networkerror/i.test(msg)
+          ? 'Could not reach the bot server (still restarting or unreachable). Please retry in a few seconds.'
+          : msg || 'Could not load Supabase status.',
+      });
     } finally {
       setIsLoading(false);
     }
@@ -130,10 +136,18 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
         text: json.message || 'Supabase configuration saved.',
       });
       onConfigured?.();
+      if (json.data?.syncingInBackground) {
+        window.setTimeout(() => {
+          void loadConfig(false);
+        }, 4000);
+      }
     } catch (err: any) {
+      const msg = String(err?.message || '');
       setFeedback({
         type: 'error',
-        text: err?.message || 'Could not save Supabase configuration.',
+        text: /failed to fetch|networkerror/i.test(msg)
+          ? 'Could not reach the bot server (request timed out or server restarting). Please retry in a few seconds.'
+          : msg || 'Could not save Supabase configuration.',
       });
     } finally {
       setIsSaving(false);
@@ -171,7 +185,13 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
             : 'Supabase Not Connected.',
       });
     } catch (err: any) {
-      setFeedback({ type: 'error', text: err?.message || 'Supabase Not Connected.' });
+      const msg = String(err?.message || '');
+      setFeedback({
+        type: 'error',
+        text: /failed to fetch|networkerror/i.test(msg)
+          ? 'Could not reach the bot server (still restarting or unreachable). Please retry in a few seconds.'
+          : msg || 'Supabase Not Connected.',
+      });
     } finally {
       setIsTesting(false);
     }
@@ -387,7 +407,7 @@ export const SupabaseConfigCard: React.FC<SupabaseConfigCardProps> = ({
             {config?.source === 'admin'
               ? 'Admin Panel'
               : config?.source === 'env'
-              ? 'Server Env'
+              ? 'Server Env (Auto)'
               : 'Not Set'}
           </span>
           <span className="block text-[10px] text-slate-500 font-medium truncate">

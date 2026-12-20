@@ -3781,8 +3781,20 @@ class WhatsAppService {
       this.isApplyingVaultRestore = false;
       this.cloudVaultBootstrapSettled = true;
       if (!this.isShuttingDown && isSupabaseVaultConfigured() && supabaseVault.didLastPullFail()) {
+        const sbErr = supabaseVault.getStatus().lastError;
+        if (sbErr) {
+          this.addLog(`⚠️ Supabase startup connect error: ${sbErr}`, 'warn');
+        }
         this.scheduleCloudVaultStartupRecovery();
       } else if (!this.isShuttingDown) {
+        if (isSupabaseVaultConfigured()) {
+          const sbStatus = supabaseVault.getStatus();
+          this.addLog(
+            `✅ Supabase auto-connected on startup (${sbStatus.hostLabel || 'cloud'}, mode=${sbStatus.mode}).`,
+            'success'
+          );
+          void supabaseVault.refreshIncrementalSessionCount(process.env).catch(() => {});
+        }
         const localTenantsCount = tenantPlatform.getTenantUserCount();
         const cmdSnapSeed = botDb.getCommandPersistenceSnapshot();
         const hasAnySeedData =
@@ -3968,6 +3980,7 @@ class WhatsAppService {
           ? sbSessions.sessions
           : null;
 
+        void supabaseVault.refreshIncrementalSessionCount(process.env).catch(() => {});
         if (sessionsToRestore) {
           const restoredCount = await this.importClusterVaultSessions(sessionsToRestore, true);
           this.addLog(
@@ -3979,6 +3992,8 @@ class WhatsAppService {
             `✅ Supabase auto-recovery succeeded! Restored ${restoredSettingsTotal} bot/cluster setting(s).`,
             'success'
           );
+        } else {
+          this.addLog('✅ Supabase auto-recovery succeeded! Connection is live.', 'success');
         }
       } catch {
         this.scheduleCloudVaultStartupRecovery();

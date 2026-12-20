@@ -1106,4 +1106,41 @@ test('SupabaseHybridVault.testConnection omits Authorization header on real fetc
   }
 });
 
+test('loadRuntimeSupabaseConfig ignores incomplete override files missing an API key or DB URL so server env stays active', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const crypto = await import('node:crypto');
+  const { loadRuntimeSupabaseConfig, clearRuntimeSupabaseConfig } = await import('./supabaseVault');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alix-sb-incomplete-'));
+  try {
+    const secret =
+      process.env.SESSION_ENCRYPTION_KEY ||
+      process.env.ADMIN_PASSWORD ||
+      process.env.SESSION_CLOUD_SECRET ||
+      'alix-md-runtime-supabase-config-v1';
+    const key = crypto.createHash('sha256').update(`alix-sb-cfg:${secret}`, 'utf8').digest();
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const payload = JSON.stringify({
+      restUrl: 'https://stale-proj.supabase.co',
+      serviceRoleKey: '',
+      dbUrl: null,
+      updatedAt: Date.now(),
+    });
+    const encrypted = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    fs.writeFileSync(
+      path.join(tmpDir, 'supabase-config.enc.json'),
+      JSON.stringify({ v: 1, iv: iv.toString('base64'), tag: tag.toString('base64'), data: encrypted.toString('base64') })
+    );
+
+    assert.equal(loadRuntimeSupabaseConfig(tmpDir), null);
+  } finally {
+    clearRuntimeSupabaseConfig(tmpDir);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 

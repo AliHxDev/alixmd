@@ -570,7 +570,11 @@ export function loadRuntimeSupabaseConfig(customDataDir?: string): RuntimeSupaba
           decipher.final(),
         ]).toString('utf8');
         const obj = JSON.parse(plain) as RuntimeSupabaseOverride;
-        if (obj && (obj.restUrl || obj.dbUrl)) {
+        const hasValidRestOverride = Boolean(
+          normalizeSupabaseRestUrl(obj?.restUrl) && normalizeSupabaseApiKey(obj?.serviceRoleKey)
+        );
+        const hasValidDbOverride = Boolean(obj?.dbUrl && /^postgres(?:ql)?:\/\//i.test(String(obj.dbUrl).trim()));
+        if (obj && (hasValidRestOverride || hasValidDbOverride)) {
           cachedRuntimeOverride = obj;
           return obj;
         }

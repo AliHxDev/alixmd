@@ -1668,61 +1668,62 @@ apiRouter.post('/admin/supabase/config', requireAdminAuth, async (req: Request, 
 
     await supabaseVault.resetForReconfiguration();
     const health = await supabaseVault.testConnection(process.env);
-
-    let syncedSessions = 0;
-    let syncedState = false;
-    let syncedCreators = false;
-    let restoredFromCloud = null as Awaited<ReturnType<typeof whatsappService.forceRestoreFromCloudVault>> | null;
-    if (health.connected && health.tablesReady) {
-      // CRITICAL: Pull & non-destructively merge remote Supabase state FIRST before flushing local state,
-      // so reconnecting Supabase on a restarted dyno NEVER overwrites saved settings, commands, or servers!
-      restoredFromCloud = await whatsappService.forceRestoreFromCloudVault().catch(() => null);
-      syncedState = await whatsappService.flushSupabaseBotStateNow().catch(() => false);
-      syncedCreators = await whatsappService
-        .flushSupabaseSyncNow({ syncAccounts: true, syncServers: true })
-        .catch(() => false);
-      syncedSessions = await whatsappService.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
-      const workerBackups = botDb.getAllWorkerVaultBackups();
-      for (const [wk, wv] of Object.entries(workerBackups)) {
-        const wUrl = wv?.workerUrl || wk;
-        if (wUrl && wv?.sessions && Object.keys(wv.sessions).length > 0) {
-          syncedSessions += await whatsappService
-            .syncWorkerSessionsToSupabase(wUrl, wv.sessions)
-            .catch(() => 0);
-        }
-      }
-      await supabaseVault.refreshIncrementalSessionCount(process.env).catch(() => {});
-    }
-
-    const updatedHealth = await supabaseVault.testConnection(process.env);
     const config = getMaskedRuntimeSupabaseConfig(process.env);
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
+    const syncingInBackground = Boolean(health.connected && health.tablesReady);
+
+    if (syncingInBackground) {
+      // Run heavy restore + multi-table sync asynchronously so Heroku's 30s router never drops the request (H12 / Failed to fetch).
+      setTimeout(() => {
+        void (async () => {
+          try {
+            const restored = await whatsappService.forceRestoreFromCloudVault().catch(() => null);
+            await whatsappService.flushSupabaseBotStateNow().catch(() => false);
+            await whatsappService
+              .flushSupabaseSyncNow({ syncAccounts: true, syncServers: true })
+              .catch(() => false);
+            let syncedSessions = await whatsappService.flushAllLocalSessionsToSupabaseNow().catch(() => 0);
+            const workerBackups = botDb.getAllWorkerVaultBackups();
+            for (const [wk, wv] of Object.entries(workerBackups)) {
+              const wUrl = wv?.workerUrl || wk;
+              if (wUrl && wv?.sessions && Object.keys(wv.sessions).length > 0) {
+                syncedSessions += await whatsappService
+                  .syncWorkerSessionsToSupabase(wUrl, wv.sessions)
+                  .catch(() => 0);
+              }
+            }
+            await supabaseVault.refreshIncrementalSessionCount(process.env).catch(() => {});
+            console.log(
+              `[Supabase] Background connect sync finished (restoredSettings=${restored?.restoredSettings ?? 0}, restoredServers=${restored?.restoredServers ?? 0}, restoredCommands=${restored?.restoredCommands ?? 0}, syncedSessions=${syncedSessions})`
+            );
+          } catch (bgErr: any) {
+            console.error('[Supabase] Background connect sync notice:', bgErr?.message || bgErr);
+          }
+        })();
+      }, 50).unref?.();
+    }
+
     botDb.logAudit(
       'SUPABASE_CONFIG_SAVED',
-      `Updated Admin Supabase config (host=${config.hostLabel || 'custom'}, connected=${updatedHealth.connected}, tablesReady=${updatedHealth.tablesReady}, restoredSettings=${restoredFromCloud?.restoredSettings ?? 0}, restoredServers=${restoredFromCloud?.restoredServers ?? 0}, restoredCommands=${restoredFromCloud?.restoredCommands ?? 0}, syncedSessions=${syncedSessions})`,
+      `Updated Admin Supabase config (host=${config.hostLabel || 'custom'}, connected=${health.connected}, tablesReady=${health.tablesReady}, syncingInBackground=${syncingInBackground})`,
       ip
     );
 
     res.json({
       success: true,
-      message: updatedHealth.tablesReady
-        ? restoredFromCloud &&
-          (restoredFromCloud.restoredSettings > 0 ||
-            restoredFromCloud.restoredServers > 0 ||
-            restoredFromCloud.restoredCommands > 0 ||
-            restoredFromCloud.restoredSessions > 0)
-          ? `Connected to Supabase! Restored ${restoredFromCloud.restoredSettings} setting(s), ${restoredFromCloud.restoredServers} server(s), ${restoredFromCloud.restoredCommands} command(s) & ${restoredFromCloud.restoredSessions} session(s).`
-          : `Connected to Supabase and synced ${syncedSessions} session(s) permanently!`
-        : updatedHealth.needsSqlSetup
+      message: health.tablesReady
+        ? 'Connected to Supabase! Restoring and syncing all sessions, settings, commands & servers in background.'
+        : health.needsSqlSetup
         ? 'Connected to Supabase! Please run the provided SQL script in Supabase SQL Editor to finish table setup.'
-        : updatedHealth.lastError || 'Saved Supabase credentials, but connection check reported an error.',
+        : health.lastError || 'Saved Supabase credentials, but connection check reported an error.',
       data: {
         config,
-        health: updatedHealth,
-        syncedSessions,
-        syncedState,
-        syncedCreators,
-        restoredFromCloud,
+        health,
+        syncingInBackground,
+        syncedSessions: 0,
+        syncedState: false,
+        syncedCreators: false,
+        restoredFromCloud: null,
         cloudVault: whatsappService.getCloudVaultStatus(),
       },
     });
