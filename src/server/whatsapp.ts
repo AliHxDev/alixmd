@@ -74,6 +74,7 @@ import {
   hydrateCommandsFromGitHubRepo,
   isGitHubCommandsSyncActive,
   parseCommandHeaderMetadata,
+  scanLocalCustomCommandFiles,
 } from './githubCommandsSync.ts';
 import {
   isGitHubConfigSyncActive,
@@ -1502,6 +1503,8 @@ class WhatsAppService {
   private hasUnsyncedGitHubCommands = false;
   private githubCommandsHydratePromise: Promise<number> | null = null;
   private githubCommandsHydrateSettled = false;
+  private githubCommandsHydrateOk = false;
+  private lastGitHubCommandsHydrateAttemptAt = 0;
   private inFlightWaVersionPromise: Promise<[number, number, number]> | null = null;
   private inFlightLazyStatePull: Promise<boolean> | null = null;
   private lastLazyStatePullAt = 0;
@@ -6017,6 +6020,16 @@ class WhatsAppService {
   }
 
   public async waitForGitHubCommandsHydration(timeoutMs = 2500): Promise<void> {
+    if (
+      this.githubCommandsHydrateSettled &&
+      !this.githubCommandsHydrateOk &&
+      !this.isShuttingDown &&
+      isGitHubCommandsSyncActive(botDb.getSettings(), process.env) &&
+      Date.now() - this.lastGitHubCommandsHydrateAttemptAt > 30_000
+    ) {
+      this.githubCommandsHydrateSettled = false;
+      this.githubCommandsHydratePromise = this.hydrateCommandsFromGitHubInBackground();
+    }
     if (this.githubCommandsHydrateSettled) return;
     if (!this.githubCommandsHydratePromise) return;
     try {
@@ -6602,7 +6615,7 @@ class WhatsAppService {
           ghSettingsOk = Boolean(ghRes?.synced);
         }
 
-        const shouldKeepCommandsInSupabase =
+        const shouldSyncCommandsToSupabase =
           !commandsInGitHubOnly || this.hasUnsyncedGitHubCommands;
 
         const [ok1, ok2, ok3] = await Promise.all([
@@ -6616,14 +6629,16 @@ class WhatsAppService {
                 knownWorkerUrls: settingsSnap.knownWorkerUrls || [],
                 updatedAt: Date.now(),
               }),
-          supabaseVault.upsertBotStateRow('commands_snapshot', {
-            customCommands: shouldKeepCommandsInSupabase ? cmdSnap.customCommands : [],
-            deletedBuiltInCommands: cmdSnap.deletedBuiltInCommands,
-            deletedCustomCommands: cmdSnap.deletedCustomCommands,
-            deletedCategories: cmdSnap.deletedCategories,
-            customCategories: cmdSnap.customCategories,
-            updatedAt: Date.now(),
-          }),
+          shouldSyncCommandsToSupabase
+            ? supabaseVault.upsertBotStateRow('commands_snapshot', {
+                customCommands: cmdSnap.customCommands,
+                deletedBuiltInCommands: cmdSnap.deletedBuiltInCommands,
+                deletedCustomCommands: cmdSnap.deletedCustomCommands,
+                deletedCategories: cmdSnap.deletedCategories,
+                customCategories: cmdSnap.customCategories,
+                updatedAt: Date.now(),
+              })
+            : Promise.resolve(true),
           supabaseVault.upsertBotStateRow('auto_joins', {
             autoJoins,
             updatedAt: Date.now(),
@@ -6674,20 +6689,9 @@ class WhatsAppService {
     if (this.githubCommandsHydratePromise && !this.githubCommandsHydrateSettled) {
       return await this.githubCommandsHydratePromise;
     }
-    const settings = botDb.getSettings();
-    if (!isGitHubCommandsSyncActive(settings, process.env)) {
-      this.githubCommandsHydrateSettled = true;
-      return 0;
-    }
+    this.lastGitHubCommandsHydrateAttemptAt = Date.now();
     const task = (async (): Promise<number> => {
       try {
-        const res = await hydrateCommandsFromGitHubRepo({
-          settings,
-          env: process.env,
-          timeoutMs: 12_000,
-          maxDownloads: 250,
-        });
-        if (!res.ok) return 0;
         const deletedSet = new Set(
           (botDb.getCommandPersistenceSnapshot().deletedCustomCommands || []).map((d) =>
             String(d?.name || '').trim().toLowerCase()
@@ -6695,20 +6699,24 @@ class WhatsAppService {
         );
         let syncedLocal = 0;
 
-        const registerCommandModule = (relPath: string, content: string, reloadFile: boolean) => {
+        const registerCommandModule = (relPath: string, content: string, forceUpdate: boolean) => {
           if (!content || !content.trim()) return;
-          if (reloadFile) {
-            reloadFolderCommandFile(relPath);
-          }
           const meta = parseCommandHeaderMetadata(content, relPath);
           if (deletedSet.has(meta.name.toLowerCase())) return;
+          const isCustomOverride = forceUpdate || meta.isCustomTagged;
           const existing = botDb.getCommandByName(meta.name);
           if (existing) {
-            if (reloadFile && (existing.source_code !== content || existing.is_js !== 1)) {
+            const needsUpgrade =
+              existing.is_js !== 1 ||
+              existing.source_code !== content ||
+              (meta.isCustomTagged && (existing.enabled === 1) !== meta.enabled);
+            if (isCustomOverride && needsUpgrade) {
+              reloadFolderCommandFile(relPath);
               botDb.updateCommand(existing.id, {
                 description: meta.description || existing.description,
                 category: meta.category || existing.category,
                 aliases: meta.aliases || existing.aliases,
+                enabled: meta.isCustomTagged ? meta.enabled : existing.enabled === 1,
                 source_code: content,
                 file_name: meta.fileName,
                 is_js: true,
@@ -6717,7 +6725,8 @@ class WhatsAppService {
               });
               syncedLocal++;
             }
-          } else {
+          } else if (isCustomOverride) {
+            reloadFolderCommandFile(relPath);
             try {
               botDb.createCommand({
                 name: meta.name,
@@ -6725,7 +6734,7 @@ class WhatsAppService {
                 category: meta.category,
                 response: `Command .${meta.name} executed.`,
                 aliases: meta.aliases,
-                enabled: true,
+                enabled: meta.enabled,
                 source_code: content,
                 file_name: meta.fileName,
                 is_js: true,
@@ -6737,11 +6746,44 @@ class WhatsAppService {
           }
         };
 
+        // 1. Always restore local @ali-custom-meta tagged custom commands first (<5ms, zero network)
+        const localCustomFiles = scanLocalCustomCommandFiles(process.cwd());
+        for (const lf of localCustomFiles) {
+          registerCommandModule(lf.relPath, lf.content, true);
+        }
+
+        // 2. Pull any missing/updated commands directly from GitHub commands/ if configured
+        const settings = botDb.getSettings();
+        if (!isGitHubCommandsSyncActive(settings, process.env)) {
+          this.githubCommandsHydrateOk = true;
+          return syncedLocal;
+        }
+
+        const res = await hydrateCommandsFromGitHubRepo({
+          settings,
+          env: process.env,
+          timeoutMs: 12_000,
+          maxDownloads: 250,
+        });
+        if (!res.ok) {
+          this.githubCommandsHydrateOk = false;
+          // Schedule one delayed retry so temporary GitHub blips after restart never leave commands missing
+          const retryT = setTimeout(() => {
+            if (!this.isShuttingDown && !this.githubCommandsHydrateOk) {
+              this.githubCommandsHydrateSettled = false;
+              this.githubCommandsHydratePromise = this.hydrateCommandsFromGitHubInBackground();
+            }
+          }, 20_000);
+          if (retryT.unref) retryT.unref();
+          return syncedLocal;
+        }
+
+        this.githubCommandsHydrateOk = true;
         for (const file of res.hydratedFiles) {
           registerCommandModule(file.relPath, file.content, true);
         }
 
-        // Also ensure SHA-matched commands already on disk are registered in SQLite if the DB restarted empty
+        // Also ensure SHA-matched @ali-custom-meta tagged commands on disk are registered even if overriding a built-in stub
         const rootDir = process.cwd();
         const commandsBase = path.resolve(rootDir, 'commands');
         for (const relPath of res.localMatchedPaths || []) {
@@ -6749,6 +6791,7 @@ class WhatsAppService {
             const absPath = path.resolve(rootDir, relPath);
             if (!absPath.startsWith(commandsBase + path.sep) || !fs.existsSync(absPath)) continue;
             const diskContent = fs.readFileSync(absPath, 'utf8');
+            if (!diskContent.includes('@ali-custom-meta')) continue;
             registerCommandModule(relPath, diskContent, false);
           } catch {}
         }
@@ -6760,6 +6803,7 @@ class WhatsAppService {
         }
         return syncedLocal;
       } catch (err: any) {
+        this.githubCommandsHydrateOk = false;
         console.warn(`[GitHubCommands] Startup hydrate skipped: ${err?.message || err}`);
         return 0;
       } finally {

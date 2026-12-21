@@ -4109,8 +4109,23 @@ apiRouter.post('/admin/commands/:id/toggle', requireAdminAuth, async (req: Reque
     const ip = (req.headers['x-forwarded-for'] as string)?.split(',')[0].trim() || req.ip || '127.0.0.1';
     botDb.logAudit('TOGGLE_COMMAND', `${enabled ? 'Enabled' : 'Disabled'} command .${cmd.name}`, ip);
     scheduleClusterPushSync();
-    if (!isGitHubCommandsSyncActive(botDb.getSettings(), process.env)) {
+    const useGitHubOnly = isGitHubCommandsSyncActive(botDb.getSettings(), process.env);
+    if (!useGitHubOnly) {
       await whatsappService.syncCommandsToSupabaseNow(5000);
+    }
+    if (isCustomSaveableCommand(cmd)) {
+      const ghSync = await syncCommandToGitHubAndDisk(cmd, {
+        action: 'update',
+        settings: botDb.getSettings(),
+        env: process.env,
+      }).catch(() => null);
+      if (ghSync?.localSaved) {
+        reloadFolderCommandFile(ghSync.relPath);
+      }
+      if (!ghSync?.synced && useGitHubOnly) {
+        whatsappService.markGitHubCommandSyncFailure(true);
+        await whatsappService.syncCommandsToSupabaseNow(6000, { forceSupabaseFallback: true });
+      }
     }
     res.json({ success: true, data: cmd });
   } catch (err: any) {

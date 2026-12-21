@@ -227,23 +227,66 @@ export function buildGitHubCommandRelPath(cmd: {
   return `commands/${folder}/${fileName}`;
 }
 
+const CUSTOM_CMD_META_RE = /^\/\*\s*@ali-custom-meta\s+(\{[^\n]*?\})\s*\*\/\s*\n?/;
+
+export interface CustomCommandHeaderMeta {
+  name?: string;
+  aliases?: string;
+  category?: string;
+  description?: string;
+  enabled?: boolean;
+  fileName?: string;
+}
+
+export function stripCustomCommandMetaHeader(code: string): string {
+  return String(code || '').replace(/\r\n/g, '\n').replace(CUSTOM_CMD_META_RE, '');
+}
+
+export function injectCustomCommandMetaHeader(code: string, meta: CustomCommandHeaderMeta): string {
+  const cleanCode = stripCustomCommandMetaHeader(code).trim();
+  const payload: Record<string, any> = {
+    name: sanitizeCommandNameSlug(meta.name),
+    category: sanitizeCommandFolderCategory(meta.category),
+    description: String(meta.description || '').trim().slice(0, 180),
+    aliases: String(meta.aliases || '').trim().slice(0, 240),
+    enabled: meta.enabled !== false,
+  };
+  if (meta.fileName) {
+    payload.fileName = sanitizeCommandFileName(meta.fileName, payload.name);
+  }
+  const jsonSafe = JSON.stringify(payload).replace(/\*\//g, '*\\/');
+  const out = `/* @ali-custom-meta ${jsonSafe} */\n${cleanCode}`;
+  return out.endsWith('\n') ? out : `${out}\n`;
+}
+
 export function buildCommandJsFileContent(cmd: CommandSyncInput): string {
   const isJs = cmd.is_js === 1 || cmd.is_js === true;
-  const rawSource = String(cmd.source_code || '').replace(/\r\n/g, '\n').trim();
-  if (isJs && rawSource) {
-    return rawSource.endsWith('\n') ? rawSource : `${rawSource}\n`;
-  }
-
   const cleanName = sanitizeCommandNameSlug(cmd.name);
   const category = sanitizeCommandFolderCategory(cmd.category);
   const description = String(cmd.description || `Custom ${cleanName} command`).trim() || `Custom ${cleanName} command`;
-  const aliases = String(cmd.aliases || '')
+  const aliasesStr = String(cmd.aliases || '')
     .split(',')
     .map((a) => a.trim().toLowerCase().replace(/^\./, ''))
-    .filter((a) => a && a !== cleanName);
+    .filter((a) => a && a !== cleanName)
+    .join(',');
+  const enabledFlag = cmd.enabled !== 0 && cmd.enabled !== false;
+
+  const rawSource = String(cmd.source_code || '').replace(/\r\n/g, '\n').trim();
+  if (isJs && rawSource) {
+    return injectCustomCommandMetaHeader(rawSource, {
+      name: cleanName,
+      category,
+      description,
+      aliases: aliasesStr,
+      enabled: enabledFlag,
+      fileName: cmd.file_name || undefined,
+    });
+  }
+
+  const aliases = aliasesStr ? aliasesStr.split(',') : [];
   const responseTemplate = String(cmd.response || `Command .${cleanName} executed.`);
 
-  return `/**
+  const generated = `/**
  * .${cleanName} Command - ${description.replace(/\*\//g, '* /')}
  */
 
@@ -288,6 +331,14 @@ module.exports = {
   },
 };
 `;
+  return injectCustomCommandMetaHeader(generated, {
+    name: cleanName,
+    category,
+    description,
+    aliases: aliasesStr,
+    enabled: enabledFlag,
+    fileName: cmd.file_name || undefined,
+  });
 }
 
 export function resolveGitHubCommandsConfig(
@@ -882,16 +933,54 @@ export function computeGitBlobSha(content: string | Buffer): string {
 export function parseCommandHeaderMetadata(
   code: string,
   relPath: string
-): { name: string; aliases: string; category: string; description: string; fileName: string } {
+): {
+  name: string;
+  aliases: string;
+  category: string;
+  description: string;
+  fileName: string;
+  enabled: boolean;
+  isCustomTagged: boolean;
+} {
   const parts = String(relPath || '').replace(/\\/g, '/').split('/').filter(Boolean);
   const fileName = parts[parts.length - 1] || 'command.js';
   const fallbackCategory = parts.length >= 3 ? sanitizeCommandFolderCategory(parts[1]) : 'general';
   const fallbackName = sanitizeCommandNameSlug(fileName.replace(/\.js$/i, ''));
 
-  const nameMatch = code.match(/\b(?:name|pattern)\s*:\s*(['"`])([^'"`]+)\1/);
-  const descMatch = code.match(/\bdescription\s*:\s*(['"`])([^'"`]{0,180})\1/);
-  const catMatch = code.match(/\bcategory\s*:\s*(['"`])([^'"`]{1,40})\1/);
-  const aliasMatch = code.match(/\b(?:aliases|alias)\s*:\s*\[([^\]]{0,300})\]/);
+  const normalized = String(code || '').replace(/\r\n/g, '\n');
+  const tagMatch = normalized.match(CUSTOM_CMD_META_RE);
+  if (tagMatch) {
+    try {
+      const parsed = JSON.parse(tagMatch[1].replace(/\*\\\//g, '*/')) as CustomCommandHeaderMeta;
+      const taggedName = parsed.name ? sanitizeCommandNameSlug(parsed.name) : fallbackName;
+      return {
+        name: taggedName,
+        aliases: String(parsed.aliases || '').trim(),
+        category: parsed.category ? sanitizeCommandFolderCategory(parsed.category) : fallbackCategory,
+        description: String(parsed.description || '').trim() || `Custom command .${taggedName}`,
+        fileName: parsed.fileName ? sanitizeCommandFileName(parsed.fileName, taggedName) : fileName,
+        enabled: parsed.enabled !== false,
+        isCustomTagged: true,
+      };
+    } catch {}
+  }
+
+  const exportIdx = normalized.search(/\bmodule\.exports\s*=\s*\{|\bexports\.\w+\s*=/);
+  const headerSlice =
+    exportIdx >= 0
+      ? normalized.slice(exportIdx, exportIdx + 700)
+      : normalized.slice(0, 700);
+  // Stop before execute/run function bodies so nested payload keys like { name: 'catbox.moe' } are never matched
+  const bodyBoundary = headerSlice.search(/\b(?:async\s+)?(?:execute|run|handler|exec)\s*[:(]/);
+  const metaBlock = bodyBoundary > 0 ? headerSlice.slice(0, bodyBoundary) : headerSlice;
+
+  const nameMatch =
+    metaBlock.match(/\b(?:name|pattern|cmd)\s*:\s*(['"`])([^'"`]+)\1/) ||
+    metaBlock.match(/\bcommand\s*:\s*(['"`])([^'"`]+)\1/) ||
+    metaBlock.match(/\bcommand\s*:\s*\[\s*(['"`])([^'"`]+)\1/);
+  const descMatch = metaBlock.match(/\bdescription\s*:\s*(['"`])([^'"`]{0,180})\1/);
+  const catMatch = metaBlock.match(/\bcategory\s*:\s*(['"`])([^'"`]{1,40})\1/);
+  const aliasMatch = metaBlock.match(/\b(?:aliases|alias)\s*:\s*\[([^\]]{0,300})\]/);
 
   const name = nameMatch ? sanitizeCommandNameSlug(nameMatch[2]) : fallbackName;
   const category = catMatch ? sanitizeCommandFolderCategory(catMatch[2]) : fallbackCategory;
@@ -908,7 +997,49 @@ export function parseCommandHeaderMetadata(
     aliases = found.join(',');
   }
 
-  return { name, aliases, category, description, fileName };
+  return { name, aliases, category, description, fileName, enabled: true, isCustomTagged: false };
+}
+
+/**
+ * Fast (<5ms) offline scan of local `commands/<category>/*.js` files to find
+ * user-uploaded / customized commands marked with `@ali-custom-meta`
+ * so they survive restarts even without GitHub API access or when SHA matches the checked-out slug,
+ * without touching any of the 478 built-in command files.
+ */
+export function scanLocalCustomCommandFiles(
+  rootDir = process.cwd()
+): Array<{ relPath: string; content: string; isCustomTagged: boolean }> {
+  const results: Array<{ relPath: string; content: string; isCustomTagged: boolean }> = [];
+  const commandsBase = path.resolve(rootDir, 'commands');
+  if (!fs.existsSync(commandsBase)) return results;
+
+  try {
+    const categories = fs.readdirSync(commandsBase, { withFileTypes: true });
+    for (const catEnt of categories) {
+      if (!catEnt.isDirectory()) continue;
+      const catDir = path.join(commandsBase, catEnt.name);
+      let files: fs.Dirent[] = [];
+      try {
+        files = fs.readdirSync(catDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const fEnt of files) {
+        if (!fEnt.isFile() || !fEnt.name.endsWith('.js')) continue;
+        const relPath = `commands/${catEnt.name}/${fEnt.name}`;
+        const absPath = path.join(catDir, fEnt.name);
+        try {
+          const content = fs.readFileSync(absPath, 'utf8');
+          if (!content.includes('@ali-custom-meta')) continue;
+          const meta = parseCommandHeaderMetadata(content, relPath);
+          if (meta.isCustomTagged) {
+            results.push({ relPath, content, isCustomTagged: true });
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+  return results;
 }
 
 export interface GitHubHydratedCommandFile {

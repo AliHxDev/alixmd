@@ -443,3 +443,57 @@ test('hydrateCommandsFromGitHubRepo supports env aliases, skips unchanged files 
     clearGitHubRepoVaultCaches();
   }
 });
+
+test('buildCommandJsFileContent embeds @ali-custom-meta header, avoids duplicate headers, and scanLocalCustomCommandFiles finds only tagged custom commands', async () => {
+  const { scanLocalCustomCommandFiles } = await import('./githubCommandsSync.ts');
+  const rawJs = `module.exports = {\n  name: 'orig',\n  async execute() { return { name: 'catbox.moe' }; }\n};`;
+  const first = buildCommandJsFileContent({
+    name: 'ping',
+    category: 'utility',
+    description: 'Custom ping override',
+    aliases: 'p2,pong2',
+    enabled: false,
+    is_js: 1,
+    source_code: rawJs,
+    file_name: 'ping.js',
+  });
+  const second = buildCommandJsFileContent({
+    name: 'ping',
+    category: 'utility',
+    description: 'Custom ping override v2',
+    aliases: 'p2',
+    enabled: true,
+    is_js: 1,
+    source_code: first,
+    file_name: 'ping.js',
+  });
+  assert.equal((second.match(/@ali-custom-meta/g) || []).length, 1, 'Header must not duplicate on re-save');
+  const meta = parseCommandHeaderMetadata(second, 'commands/utility/ping.js');
+  assert.equal(meta.isCustomTagged, true);
+  assert.equal(meta.name, 'ping');
+  assert.equal(meta.category, 'utility');
+  assert.equal(meta.aliases, 'p2');
+  assert.equal(meta.enabled, true);
+
+  // Nested { name: 'catbox.moe' } inside execute() body must NOT be parsed as command name
+  const untagged = `module.exports = {\n  async execute() {\n    return { name: 'catbox.moe' };\n  }\n};`;
+  const untaggedMeta = parseCommandHeaderMetadata(untagged, 'commands/ai/anime2real.js');
+  assert.equal(untaggedMeta.isCustomTagged, false);
+  assert.equal(untaggedMeta.name, 'anime2real');
+
+  // Offline scan must return ONLY @ali-custom-meta tagged files
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ali-cmd-scan-'));
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'commands', 'utility'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'commands', 'ai'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'commands', 'utility', 'ping.js'), second, 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'commands', 'ai', 'anime2real.js'), untagged, 'utf8');
+    const scanned = scanLocalCustomCommandFiles(tmpDir);
+    assert.equal(scanned.length, 1);
+    assert.equal(scanned[0].relPath, 'commands/utility/ping.js');
+    assert.equal(scanned[0].isCustomTagged, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
