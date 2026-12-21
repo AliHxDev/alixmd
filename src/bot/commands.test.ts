@@ -244,6 +244,7 @@ test('parsePairCommandArgs and resolveRenderPairingApiUrl parse phone, companion
   assert.equal(step2.buttons[0].name, 'cta_copy');
   assert.deepEqual(JSON.parse(step2.buttons[0].buttonParamsJson), {
     display_text: '📋 Copy Code (AL1X-MD24)',
+    id: 'copy_AL1XMD24',
     copy_code: 'AL1XMD24',
   });
   assert.equal(step2.buttons[1].name, 'cta_url');

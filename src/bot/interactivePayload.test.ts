@@ -4,11 +4,14 @@ import { proto, generateWAMessageFromContent } from '@whiskeysockets/baileys';
 import { encodeWAMessage } from '@whiskeysockets/baileys/lib/Utils/generics.js';
 import {
   isPrivateDirectChatJid,
+  isRecipientSelfChat,
   resolveInteractiveUserJid,
   buildInteractiveRelayAdditionalNodes,
   buildTopLevelInteractiveMessageContent,
   sanitizeInteractiveContextInfo,
+  shouldTriggerInteractiveFallback,
 } from './interactivePayload';
+import { buildPairStep2InteractiveOptions } from './commands';
 import { buildUniformSwipeMenuCards } from './swipeMenuBuilder';
 import { sanitizeOutgoingMessageProto, buildBrandConfig } from './brandingSanitizer';
 
@@ -255,3 +258,36 @@ test('sanitizeOutgoingMessageProto preserves binary media keys inside top-level 
   const outCarousel = sanitizeOutgoingMessageProto(topCarousel, brand);
   assert.equal(outCarousel, topCarousel);
 });
+
+test('isRecipientSelfChat distinguishes self PN/LID from other DMs and groups', () => {
+  const sockUser = {
+    id: '923001234567:12@s.whatsapp.net',
+    lid: '100200300400:12@lid',
+  };
+  assert.equal(isRecipientSelfChat('923001234567@s.whatsapp.net', sockUser), true);
+  assert.equal(isRecipientSelfChat('100200300400@lid', sockUser), true);
+  assert.equal(isRecipientSelfChat('923009998888@s.whatsapp.net', sockUser), false);
+  assert.equal(isRecipientSelfChat('120363000000000@g.us', sockUser), false);
+});
+
+test('shouldTriggerInteractiveFallback triggers fallback for undelivered/errored non-self chats', () => {
+  assert.equal(shouldTriggerInteractiveFallback({ delivered: true, errored: false, isSelfChat: false }), false);
+  assert.equal(shouldTriggerInteractiveFallback({ delivered: false, errored: false, isSelfChat: false }), true);
+  assert.equal(shouldTriggerInteractiveFallback({ delivered: false, errored: true, isSelfChat: true }), true);
+  assert.equal(shouldTriggerInteractiveFallback({ delivered: false, errored: false, isSelfChat: true }), false);
+});
+
+test('buildPairStep2InteractiveOptions includes id and copy_code in cta_copy plus full fallbackText', () => {
+  const step2 = buildPairStep2InteractiveOptions({
+    phone: '923001234567',
+    rawCode: 'ABCD1234',
+    portalUrl: 'https://alixbot.site',
+  });
+  const copyBtn = step2.buttons.find((b) => b.name === 'cta_copy');
+  assert.ok(copyBtn);
+  const parsed = JSON.parse(copyBtn.buttonParamsJson);
+  assert.equal(parsed.id, 'copy_ABCD1234');
+  assert.equal(parsed.copy_code, 'ABCD1234');
+  assert.ok(step2.fallbackText.includes('ABCD-1234'));
+});
+

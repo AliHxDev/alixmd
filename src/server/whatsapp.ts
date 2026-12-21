@@ -189,8 +189,10 @@ import {
 import {
   buildInteractiveRelayAdditionalNodes,
   buildTopLevelInteractiveMessageContent,
+  isRecipientSelfChat,
   resolveInteractiveUserJid,
   sanitizeInteractiveContextInfo,
+  shouldTriggerInteractiveFallback,
 } from '../bot/interactivePayload.ts';
 import {
   buildDeleteChatPayloads,
@@ -1591,6 +1593,12 @@ class WhatsAppService {
   private claimedAutoTiktokIds = new Set<string>();
   private claimedAutoDlIds = new Set<string>();
   private botSentMessageIds = new Set<string>();
+  private deliveredInteractiveIds = new BoundedTtlCache<boolean>({ maxEntries: 500, ttlMs: 5 * 60 * 1000 });
+  private failedInteractiveIds = new BoundedTtlCache<boolean>({ maxEntries: 500, ttlMs: 5 * 60 * 1000 });
+  private interactiveDeliveryWaiters = new Map<
+    string,
+    Array<(res: { delivered: boolean; errored: boolean }) => void>
+  >();
   private handledCallIds = new Set<string>();
   private handledRevokeIds = new Set<string>();
   private handledEditKeys = new Set<string>();
@@ -1637,6 +1645,64 @@ class WhatsAppService {
   private resolvedChannelInviteCache = new Map<string, { jid: string; name?: string; expiresAt: number }>();
   private pendingChannelInviteLookups = new Map<string, Promise<{ jid: string; name?: string } | null>>();
   private startupAutoJoinRetryTimer: NodeJS.Timeout | null = null;
+
+  private recordInteractiveDeliveryOutcome(msgId: string, outcome: 'delivered' | 'errored'): void {
+    const cleanId = String(msgId || '').trim();
+    if (!cleanId) return;
+    if (outcome === 'delivered') {
+      this.deliveredInteractiveIds.set(cleanId, true);
+    } else {
+      this.failedInteractiveIds.set(cleanId, true);
+    }
+    const waiters = this.interactiveDeliveryWaiters.get(cleanId);
+    if (waiters && waiters.length > 0) {
+      this.interactiveDeliveryWaiters.delete(cleanId);
+      const payload = { delivered: outcome === 'delivered', errored: outcome === 'errored' };
+      for (const resolve of waiters) {
+        try {
+          resolve(payload);
+        } catch {}
+      }
+    }
+  }
+
+  private waitForInteractiveDeliveryOutcome(
+    msgId: string,
+    timeoutMs: number = 2200
+  ): Promise<{ delivered: boolean; errored: boolean }> {
+    const cleanId = String(msgId || '').trim();
+    if (!cleanId) return Promise.resolve({ delivered: false, errored: false });
+    if (this.deliveredInteractiveIds.get(cleanId)) {
+      return Promise.resolve({ delivered: true, errored: false });
+    }
+    if (this.failedInteractiveIds.get(cleanId)) {
+      return Promise.resolve({ delivered: false, errored: true });
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (res: { delivered: boolean; errored: boolean }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res);
+      };
+      const timer = setTimeout(() => {
+        const list = this.interactiveDeliveryWaiters.get(cleanId);
+        if (list) {
+          const remaining = list.filter((fn) => fn !== done);
+          if (remaining.length > 0) {
+            this.interactiveDeliveryWaiters.set(cleanId, remaining);
+          } else {
+            this.interactiveDeliveryWaiters.delete(cleanId);
+          }
+        }
+        done({ delivered: false, errored: false });
+      }, timeoutMs);
+      const existing = this.interactiveDeliveryWaiters.get(cleanId) || [];
+      existing.push(done);
+      this.interactiveDeliveryWaiters.set(cleanId, existing);
+    });
+  }
 
   private createTrackedBoundedCache<V>(
     registry: Set<BoundedTtlCache<V>>,
@@ -14773,6 +14839,19 @@ class WhatsAppService {
             this.phoneNumber ? `${this.phoneNumber.replace(/\D/g, '')}@s.whatsapp.net` : '',
           ]);
           for (const u of updates) {
+            if (u?.key?.id && u?.key?.fromMe) {
+              const st = u?.update?.status;
+              if (st === 0 || st === 'ERROR') {
+                this.recordInteractiveDeliveryOutcome(u.key.id, 'errored');
+              } else if (
+                (typeof st === 'number' && st >= 3) ||
+                st === 'DELIVERY_ACK' ||
+                st === 'READ' ||
+                st === 'PLAYED'
+              ) {
+                this.recordInteractiveDeliveryOutcome(u.key.id, 'delivered');
+              }
+            }
             const cleanOverridePhone = liveOverride.replace(/\D/g, '');
             const sockPhone = sock?.user?.id
               ? sock.user.id.split(':')[0].split('@')[0].replace(/\D/g, '')
@@ -14872,6 +14951,20 @@ class WhatsAppService {
                   editDetails,
                 });
               }
+            }
+          }
+        });
+      } catch {}
+
+      try {
+        sock.ev.on('message-receipt.update', (receipts: any[]) => {
+          if (!Array.isArray(receipts)) return;
+          for (const item of receipts) {
+            const msgId = String(item?.key?.id || '').trim();
+            if (!msgId || !item?.key?.fromMe) continue;
+            const rcpt = item?.receipt;
+            if (rcpt && (rcpt.receiptTimestamp || rcpt.readTimestamp || rcpt.playedTimestamp)) {
+              this.recordInteractiveDeliveryOutcome(msgId, 'delivered');
             }
           }
         });
@@ -19344,11 +19437,11 @@ class WhatsAppService {
           bodyText: step1.bodyText,
           footer: step1.footer,
           buttons: step1.buttons,
-          quoted: quotedMsg,
           directNativeFlow: true,
         });
 
-        if (!sentPrompt?.key?.id) {
+        const usedStep1Buttons = Boolean(sentPrompt?.key?.id);
+        if (!usedStep1Buttons) {
           try {
             sentPrompt = await sock.sendMessage(
               remoteJid,
@@ -19360,6 +19453,28 @@ class WhatsAppService {
           }
         }
         if (sentPrompt?.key?.id) this.botSentMessageIds.add(sentPrompt.key.id);
+
+        if (
+          usedStep1Buttons &&
+          sentPrompt?.key?.id &&
+          !isRecipientSelfChat(
+            remoteJid,
+            sock.user as any,
+            String((sock as any).__sessionPhoneOverride || (sock?.user?.id ? '' : this.phoneNumber || ''))
+          )
+        ) {
+          const promptId = String(sentPrompt.key.id);
+          void (async () => {
+            const outcome = await this.waitForInteractiveDeliveryOutcome(promptId, 2200);
+            if (shouldTriggerInteractiveFallback({ ...outcome, isSelfChat: false })) {
+              const fb = await sock
+                .sendMessage(remoteJid, { text: step1.fallbackText }, quotedMsg ? { quoted: quotedMsg } : undefined)
+                .catch(() => sock.sendMessage(remoteJid, { text: step1.fallbackText }).catch(() => null));
+              if (fb?.key?.id) this.botSentMessageIds.add(fb.key.id);
+            }
+          })();
+        }
+
         this.executedCommandsCount++;
         this.addLog(
           `⚡ Prompted WhatsApp app selection for "${configuredPrefix}pair ${parsed.phone}" (${senderName})`,
@@ -19558,7 +19673,6 @@ class WhatsAppService {
         bodyText: step2.bodyText,
         footer: step2.footer,
         buttons: step2.buttons,
-        quoted: quotedMsg,
         directNativeFlow: true,
       });
 
@@ -19586,6 +19700,30 @@ class WhatsAppService {
       // Send standalone copy-only code message right underneath for effortless mobile tap-to-copy
       const copyOnlySent = await sock.sendMessage(remoteJid, { text: rawCode });
       if (copyOnlySent?.key?.id) this.botSentMessageIds.add(copyOnlySent.key.id);
+
+      // If WhatsApp filters/single-ticks the native_flow Copy Box for another recipient
+      // (no DELIVERY_ACK within 2.2s), deliver the full text Pairing Card automatically
+      // so non-self recipients always see the full code box & instructions.
+      if (
+        usedButtonCard &&
+        sentCard?.key?.id &&
+        !isRecipientSelfChat(
+          remoteJid,
+          sock.user as any,
+          String((sock as any).__sessionPhoneOverride || (sock?.user?.id ? '' : this.phoneNumber || ''))
+        )
+      ) {
+        const cardId = String(sentCard.key.id);
+        void (async () => {
+          const outcome = await this.waitForInteractiveDeliveryOutcome(cardId, 2200);
+          if (shouldTriggerInteractiveFallback({ ...outcome, isSelfChat: false })) {
+            const fallbackCardSent = await sock
+              .sendMessage(remoteJid, { text: step2.fallbackText }, quotedMsg ? { quoted: quotedMsg } : undefined)
+              .catch(() => sock.sendMessage(remoteJid, { text: step2.fallbackText }).catch(() => null));
+            if (fallbackCardSent?.key?.id) this.botSentMessageIds.add(fallbackCardSent.key.id);
+          }
+        })();
+      }
 
       this.executedCommandsCount++;
       this.addLog(

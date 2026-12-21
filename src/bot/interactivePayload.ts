@@ -101,3 +101,47 @@ export function sanitizeInteractiveContextInfo(
 
   return Object.keys(clean).length > 0 ? clean : undefined;
 }
+
+/**
+ * Returns true when the target JID belongs to the bot's own phone or LID
+ * (self-chat), where `deviceSentMessage` delivers interactive cards directly
+ * without needing a recipient `DELIVERY_ACK`.
+ */
+export function isRecipientSelfChat(
+  remoteJid?: string | null,
+  sockUser?: { id?: string | null; lid?: string | null } | null,
+  fallbackPhone?: string | null
+): boolean {
+  const target = String(remoteJid || '').trim().toLowerCase();
+  if (!target || target.endsWith('@g.us') || target.endsWith('@newsletter') || target === 'status@broadcast') {
+    return false;
+  }
+  const stripDeviceAndHost = (val?: string | null): string =>
+    String(val || '').trim().toLowerCase().split('@')[0].split(':')[0];
+
+  const targetUser = stripDeviceAndHost(target);
+  if (!targetUser) return false;
+
+  const selfCandidates = [
+    stripDeviceAndHost(sockUser?.id),
+    stripDeviceAndHost(sockUser?.lid),
+    String(fallbackPhone || '').replace(/\D/g, ''),
+  ].filter(Boolean);
+
+  return selfCandidates.includes(targetUser);
+}
+
+/**
+ * Decides whether a relayed interactive card needs a plain-text fallback
+ * so non-self recipients still receive the full pairing card when WhatsApp
+ * filters or single-ticks `native_flow` / `cta_copy` messages.
+ */
+export function shouldTriggerInteractiveFallback(params: {
+  delivered: boolean;
+  errored?: boolean;
+  isSelfChat: boolean;
+}): boolean {
+  if (params.delivered) return false;
+  if (params.errored) return true;
+  return !params.isSelfChat;
+}

@@ -1433,6 +1433,7 @@ export function buildPairStep2InteractiveOptions(params: {
         name: 'cta_copy',
         buttonParamsJson: JSON.stringify({
           display_text: `📋 Copy Code (${formattedDisplay})`,
+          id: `copy_${params.rawCode}`,
           copy_code: params.rawCode,
         }),
       },
