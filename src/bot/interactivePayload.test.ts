@@ -7,6 +7,7 @@ import {
   resolveInteractiveUserJid,
   buildInteractiveRelayAdditionalNodes,
   buildTopLevelInteractiveMessageContent,
+  sanitizeInteractiveContextInfo,
 } from './interactivePayload';
 import { buildUniformSwipeMenuCards } from './swipeMenuBuilder';
 import { sanitizeOutgoingMessageProto, buildBrandConfig } from './brandingSanitizer';
@@ -19,12 +20,15 @@ test('isPrivateDirectChatJid identifies 1:1 chats vs groups/newsletters/broadcas
   assert.equal(isPrivateDirectChatJid('status@broadcast'), false);
 });
 
-test('resolveInteractiveUserJid uses LID identity in @lid chats and PN id in PN/group chats', () => {
+test('resolveInteractiveUserJid prefers primary socket id matching gifted-btns and Baileys sendMessage', () => {
   const sockUser = {
     id: '923001234567:12@s.whatsapp.net',
     lid: '100200300400:12@lid',
   };
-  assert.equal(resolveInteractiveUserJid('555666777@lid', sockUser), '100200300400:12@lid');
+  assert.equal(
+    resolveInteractiveUserJid('555666777@lid', sockUser),
+    '923001234567:12@s.whatsapp.net'
+  );
   assert.equal(
     resolveInteractiveUserJid('923009998888@s.whatsapp.net', sockUser),
     '923001234567:12@s.whatsapp.net'
@@ -33,31 +37,52 @@ test('resolveInteractiveUserJid uses LID identity in @lid chats and PN id in PN/
     resolveInteractiveUserJid('120363000000000@g.us', sockUser),
     '923001234567:12@s.whatsapp.net'
   );
+  assert.equal(
+    resolveInteractiveUserJid('555666777@lid', { lid: '100200300400:12@lid' }),
+    '100200300400:12@lid'
+  );
 });
 
-test('buildInteractiveRelayAdditionalNodes injects biz + biz_bot node for 1:1 private chats and only biz for groups', () => {
-  const dmNodes = buildInteractiveRelayAdditionalNodes('923001234567@s.whatsapp.net', 'native_flow');
-  assert.equal(dmNodes.length, 2);
-  assert.equal(dmNodes[0].tag, 'biz');
-  assert.equal(dmNodes[0].content?.[0]?.content?.[0]?.attrs?.v, '9');
-  assert.deepEqual(dmNodes[1], { tag: 'bot', attrs: { biz_bot: '1' } });
-
-  const lidCarouselNodes = buildInteractiveRelayAdditionalNodes('1234567890@lid', 'carousel');
-  assert.equal(lidCarouselNodes.length, 2);
-  assert.equal(lidCarouselNodes[0].content?.[0]?.content?.[0]?.attrs?.v, '2');
-  assert.deepEqual(lidCarouselNodes[1], { tag: 'bot', attrs: { biz_bot: '1' } });
-
-  const groupNodes = buildInteractiveRelayAdditionalNodes('120363000000000@g.us', 'carousel');
-  assert.equal(groupNodes.length, 1);
-  assert.equal(groupNodes[0].tag, 'biz');
-  assert.equal(groupNodes[0].content?.[0]?.content?.[0]?.attrs?.v, '2');
+test('buildInteractiveRelayAdditionalNodes emits ONLY <biz> native_flow v=9 and NO <bot biz_bot="1"/> node', () => {
+  for (const [jid, variant] of [
+    ['923001234567@s.whatsapp.net', 'native_flow'],
+    ['1234567890@lid', 'carousel'],
+    ['120363000000000@g.us', 'carousel'],
+  ] as const) {
+    const nodes = buildInteractiveRelayAdditionalNodes(jid, variant);
+    assert.equal(nodes.length, 1);
+    assert.equal(nodes[0].tag, 'biz');
+    assert.equal(nodes[0].content?.[0]?.tag, 'interactive');
+    assert.equal(nodes[0].content?.[0]?.attrs?.type, 'native_flow');
+    assert.equal(nodes[0].content?.[0]?.content?.[0]?.attrs?.v, '9');
+    assert.equal(nodes[0].content?.[0]?.content?.[0]?.attrs?.name, 'mixed');
+    assert.equal(
+      nodes.some((n) => n.tag === 'bot'),
+      false
+    );
+  }
 });
 
-test('.menu interactive message encodes at top-level without viewOnceMessage and supports Baileys reporting token', async () => {
+test('sanitizeInteractiveContextInfo removes forwarding/ad fields while keeping mentions', () => {
+  const dirty = {
+    forwardingScore: 999,
+    isForwarded: true,
+    forwardedNewsletterMessageInfo: { newsletterJid: '120363@newsletter', newsletterName: 'Test' },
+    externalAdReply: { title: 'Test', sourceUrl: 'https://whatsapp.com/channel/123' },
+  };
+  assert.equal(sanitizeInteractiveContextInfo(dirty), undefined);
+
+  const withMentions = sanitizeInteractiveContextInfo(dirty, ['923001112233@s.whatsapp.net']);
+  assert.deepEqual(withMentions, { mentionedJid: ['923001112233@s.whatsapp.net'] });
+
+  const withExpiry = sanitizeInteractiveContextInfo({ ...dirty, expiration: 86400 });
+  assert.deepEqual(withExpiry, { expiration: 86400 });
+});
+
+test('.menu interactive message encodes directly at top-level without viewOnceMessage or empty deviceListMetadata', async () => {
   const interactiveMessage = proto.Message.InteractiveMessage.create({
     header: proto.Message.InteractiveMessage.Header.create({
       title: '✦ MR ALI MD ✦',
-      hasMediaAttachment: false,
     }),
     body: proto.Message.InteractiveMessage.Body.create({
       text: 'Main VIP Menu Body',
@@ -88,20 +113,64 @@ test('.menu interactive message encodes at top-level without viewOnceMessage and
   });
 
   const payload = buildTopLevelInteractiveMessageContent(interactiveMessage);
+  assert.deepEqual(Object.keys(payload), ['interactiveMessage']);
+
   const waMsg = generateWAMessageFromContent('923009998888@s.whatsapp.net', payload as any, {
     userJid: '923001234567:12@s.whatsapp.net',
   });
 
   assert.equal(waMsg.message?.viewOnceMessage, null);
+  assert.equal(waMsg.message?.messageContextInfo, null);
   assert.ok(waMsg.message?.interactiveMessage);
   assert.equal(waMsg.message?.interactiveMessage?.nativeFlowMessage?.buttons?.length, 3);
-  assert.equal(waMsg.message?.messageContextInfo?.messageSecret?.length, 32);
 
   const encoded = encodeWAMessage(waMsg.message!);
   assert.ok(encoded.length > 50);
 });
 
-test('.swipemenu 10-card carousel encodes at top-level without viewOnceMessage and with 32-byte messageSecret', async () => {
+test('.pair interactive card encodes cleanly with cta_copy and cta_url buttons', async () => {
+  const interactiveMessage = proto.Message.InteractiveMessage.create({
+    header: proto.Message.InteractiveMessage.Header.create({
+      title: '🔗 PAIR CODE READY',
+    }),
+    body: proto.Message.InteractiveMessage.Body.create({
+      text: 'Code: ABCD-1234',
+    }),
+    footer: proto.Message.InteractiveMessage.Footer.create({
+      text: 'Tap below to copy',
+    }),
+    nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
+      buttons: [
+        {
+          name: 'cta_copy',
+          buttonParamsJson: JSON.stringify({ display_text: '📋 Copy Code', copy_code: 'ABCD1234' }),
+        },
+        {
+          name: 'cta_url',
+          buttonParamsJson: JSON.stringify({
+            display_text: '🌐 Open Pairing Portal',
+            url: 'https://alixbot.site',
+            merchant_url: 'https://alixbot.site',
+          }),
+        },
+      ],
+    }),
+  });
+
+  const payload = buildTopLevelInteractiveMessageContent(interactiveMessage);
+  const waMsg = generateWAMessageFromContent('923009998888@s.whatsapp.net', payload as any, {
+    userJid: '923001234567:12@s.whatsapp.net',
+  });
+
+  assert.equal(waMsg.message?.viewOnceMessage, null);
+  assert.equal(waMsg.message?.messageContextInfo, null);
+  assert.equal(waMsg.message?.interactiveMessage?.nativeFlowMessage?.buttons?.length, 2);
+
+  const encoded = encodeWAMessage(waMsg.message!);
+  assert.ok(encoded.length > 50);
+});
+
+test('.swipemenu 10-card carousel encodes directly at top-level without viewOnceMessage or empty deviceListMetadata', async () => {
   const uniformCards = buildUniformSwipeMenuCards({
     prefix: '.',
     ownerName: 'ALI-MD Owner',
@@ -113,7 +182,6 @@ test('.swipemenu 10-card carousel encodes at top-level without viewOnceMessage a
       header: proto.Message.InteractiveMessage.Header.create({
         title: card.title,
         subtitle: card.subtitle,
-        hasMediaAttachment: false,
       }),
       body: proto.Message.InteractiveMessage.Body.create({ text: card.bodyText }),
       footer: proto.Message.InteractiveMessage.Footer.create({ text: card.footerText }),
@@ -139,12 +207,12 @@ test('.swipemenu 10-card carousel encodes at top-level without viewOnceMessage a
 
   const payload = buildTopLevelInteractiveMessageContent(carouselInteractive);
   const waMsg = generateWAMessageFromContent('1234567890@lid', payload as any, {
-    userJid: '999888777666:2@lid',
+    userJid: '923001234567:12@s.whatsapp.net',
   });
 
   assert.equal(waMsg.message?.viewOnceMessage, null);
+  assert.equal(waMsg.message?.messageContextInfo, null);
   assert.equal(waMsg.message?.interactiveMessage?.carouselMessage?.cards?.length, 10);
-  assert.equal(waMsg.message?.messageContextInfo?.messageSecret?.length, 32);
 
   const encoded = encodeWAMessage(waMsg.message!);
   assert.ok(encoded.length > 500);
@@ -155,7 +223,6 @@ test('sanitizeOutgoingMessageProto preserves binary media keys inside top-level 
   const brand = buildBrandConfig({});
 
   const topInteractive = {
-    messageContextInfo: { deviceListMetadataVersion: 2 },
     interactiveMessage: {
       header: {
         title: 'Menu',
@@ -171,7 +238,6 @@ test('sanitizeOutgoingMessageProto preserves binary media keys inside top-level 
   assert.ok(outInteractive.interactiveMessage.header.imageMessage.mediaKey instanceof Uint8Array);
 
   const topCarousel = {
-    messageContextInfo: { deviceListMetadataVersion: 2 },
     interactiveMessage: {
       body: { text: 'Swipe' },
       carouselMessage: {

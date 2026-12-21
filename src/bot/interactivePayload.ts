@@ -1,11 +1,7 @@
-import crypto from 'crypto';
-
 export type InteractiveRelayVariant = 'native_flow' | 'carousel';
 
 /**
- * Returns true when the destination JID is a 1:1 private chat (PN or LID),
- * where WhatsApp requires `{ tag: 'bot', attrs: { biz_bot: '1' } }` in `additionalNodes`
- * so native interactive flows and carousel cards render and deliver to recipients.
+ * Returns true when the destination JID is a 1:1 private chat (PN or LID).
  */
 export function isPrivateDirectChatJid(remoteJid?: string | null): boolean {
   const clean = String(remoteJid || '').trim().toLowerCase();
@@ -22,34 +18,30 @@ export function isPrivateDirectChatJid(remoteJid?: string | null): boolean {
 }
 
 /**
- * Picks the conversation-appropriate sender identity for `generateWAMessageFromContent`:
- * matches Baileys `relayMessage` by using the socket's LID identity inside `@lid` threads.
+ * Resolves the sender user JID for `generateWAMessageFromContent` using the
+ * socket's primary JID (`sock.user.id`), matching Baileys `sendMessage` and `gifted-btns`.
  */
 export function resolveInteractiveUserJid(
-  remoteJid?: string | null,
+  _remoteJid?: string | null,
   sockUser?: { id?: string | null; lid?: string | null } | null,
   fallbackUserJid?: string | null
 ): string {
-  const cleanRemote = String(remoteJid || '').trim().toLowerCase();
-  const lid = String(sockUser?.lid || '').trim();
   const id = String(sockUser?.id || '').trim();
   const fallback = String(fallbackUserJid || '').trim();
-  if (cleanRemote.endsWith('@lid') && lid) {
-    return lid;
-  }
-  return id || lid || fallback || '123456789@s.whatsapp.net';
+  const lid = String(sockUser?.lid || '').trim();
+  return id || fallback || lid || '123456789@s.whatsapp.net';
 }
 
 /**
- * Builds the XMPP `<biz>` + optional `<bot biz_bot="1"/>` nodes expected by WhatsApp
- * for interactive native-flow menus (`v: '9'`) and swipe carousels (`v: '2'`).
+ * Builds the XMPP `<biz>` interactive native-flow node matching `gifted-btns`
+ * and standard WhatsApp multi-device delivery (without `<bot biz_bot="1"/>`, which
+ * causes non-Meta-AI clients to strip buttons or drop interactive messages).
  */
 export function buildInteractiveRelayAdditionalNodes(
-  remoteJid?: string | null,
-  variant: InteractiveRelayVariant = 'native_flow'
+  _remoteJid?: string | null,
+  _variant: InteractiveRelayVariant = 'native_flow'
 ): Array<{ tag: string; attrs: Record<string, string>; content?: any[] }> {
-  const nativeFlowVersion = variant === 'carousel' ? '2' : '9';
-  const nodes: Array<{ tag: string; attrs: Record<string, string>; content?: any[] }> = [
+  return [
     {
       tag: 'biz',
       attrs: {},
@@ -60,48 +52,52 @@ export function buildInteractiveRelayAdditionalNodes(
           content: [
             {
               tag: 'native_flow',
-              attrs: { v: nativeFlowVersion, name: 'mixed' },
+              attrs: { v: '9', name: 'mixed' },
             },
           ],
         },
       ],
     },
   ];
-
-  if (isPrivateDirectChatJid(remoteJid)) {
-    nodes.push({ tag: 'bot', attrs: { biz_bot: '1' } });
-  }
-
-  return nodes;
 }
 
 /**
- * Wraps an InteractiveMessage / CarouselMessage at top level (NO `viewOnceMessage` wrapper)
- * with a 32-byte `messageSecret` so WhatsApp recipients receive and ACK the stanza and
- * Baileys attaches valid reporting tokens + `deviceSentMessage` metadata.
+ * Wraps an InteractiveMessage / CarouselMessage directly at top level (`{ interactiveMessage }`),
+ * matching `gifted-btns` and `.pair` (NO `viewOnceMessage` wrapper and NO empty `deviceListMetadata`).
  */
 export function buildTopLevelInteractiveMessageContent(
-  interactiveMessage: any,
-  messageSecret?: Buffer
+  interactiveMessage: any
 ): {
-  messageContextInfo: {
-    deviceListMetadata: Record<string, never>;
-    deviceListMetadataVersion: number;
-    messageSecret: Buffer;
-  };
   interactiveMessage: any;
 } {
-  const secret =
-    messageSecret && Buffer.isBuffer(messageSecret) && messageSecret.length === 32
-      ? messageSecret
-      : crypto.randomBytes(32);
-
   return {
-    messageContextInfo: {
-      deviceListMetadata: {},
-      deviceListMetadataVersion: 2,
-      messageSecret: secret,
-    },
     interactiveMessage,
   };
+}
+
+/**
+ * Strips forwarding/ad-reply metadata (`forwardingScore`, `isForwarded`,
+ * `externalAdReply`, `forwardedNewsletterMessageInfo`) from InteractiveMessage /
+ * CarouselMessage `contextInfo` so recipients do not drop the interactive card
+ * when combined with `quoted` reply context, while keeping `mentionedJid` etc.
+ */
+export function sanitizeInteractiveContextInfo(
+  contextInfo?: any,
+  mentions?: string[]
+): any | undefined {
+  const clean: Record<string, any> =
+    contextInfo && typeof contextInfo === 'object' ? { ...contextInfo } : {};
+
+  delete clean.forwardingScore;
+  delete clean.isForwarded;
+  delete clean.externalAdReply;
+  delete clean.forwardedNewsletterMessageInfo;
+  delete clean.forwardingSource;
+  delete clean.businessMessageForwardInfo;
+
+  if (Array.isArray(mentions) && mentions.length > 0) {
+    clean.mentionedJid = [...mentions];
+  }
+
+  return Object.keys(clean).length > 0 ? clean : undefined;
 }

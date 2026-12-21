@@ -190,6 +190,7 @@ import {
   buildInteractiveRelayAdditionalNodes,
   buildTopLevelInteractiveMessageContent,
   resolveInteractiveUserJid,
+  sanitizeInteractiveContextInfo,
 } from '../bot/interactivePayload.ts';
 import {
   buildDeleteChatPayloads,
@@ -9520,9 +9521,9 @@ class WhatsAppService {
 
   /**
    * Sends modern WhatsApp interactive native-flow buttons & selectable list messages.
-   * Uses top-level { messageContextInfo, interactiveMessage } (no viewOnceMessage wrapper)
-   * and attaches <biz><interactive type="native_flow" .../></biz> plus <bot biz_bot="1"/>
-   * on 1:1 private chats so recipients receive and render all interactive buttons cleanly.
+   * Uses top-level { interactiveMessage } (no viewOnceMessage wrapper, no <bot biz_bot="1"/>)
+   * and strips forwarding/ad metadata from contextInfo so both .pair and .menu/.swipemenu
+   * deliver reliably with buttons visible to all recipients.
    */
   public async sendInteractiveMessage(
     sock: WASocket,
@@ -9557,12 +9558,7 @@ class WhatsAppService {
       );
       if (validButtons.length === 0) return null;
 
-      let headerObj: any = options.directNativeFlow
-        ? { title: options.title || '' }
-        : {
-            title: options.title || '',
-            hasMediaAttachment: false,
-          };
+      let headerObj: any = { title: options.title || '' };
 
       const hasVideoPayload =
         options.videoBuffer &&
@@ -9614,16 +9610,10 @@ class WhatsAppService {
         return null;
       }
 
-      const clonedContextInfo = options.contextInfo
-        ? {
-            ...options.contextInfo,
-            ...(options.mentions && options.mentions.length > 0
-              ? { mentionedJid: [...options.mentions] }
-              : {}),
-          }
-        : options.mentions && options.mentions.length > 0
-        ? { mentionedJid: [...options.mentions] }
-        : undefined;
+      const cleanContextInfo = sanitizeInteractiveContextInfo(
+        options.contextInfo,
+        options.mentions
+      );
 
       const interactiveMessage = proto.Message.InteractiveMessage.create({
         body: proto.Message.InteractiveMessage.Body.create({ text: options.bodyText }),
@@ -9634,7 +9624,7 @@ class WhatsAppService {
         nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
           buttons: validButtons,
         }),
-        ...(clonedContextInfo ? { contextInfo: clonedContextInfo } : {}),
+        ...(cleanContextInfo ? { contextInfo: cleanContextInfo } : {}),
       });
 
       const messageContent = buildTopLevelInteractiveMessageContent(interactiveMessage);
@@ -9732,7 +9722,6 @@ class WhatsAppService {
           : {
               title: card.title,
               subtitle: card.subtitle,
-              hasMediaAttachment: false,
             };
 
         const cardButtons: any[] = [
@@ -9777,7 +9766,7 @@ class WhatsAppService {
       });
 
       const totalVisibleCommands = uniformCards.reduce((sum, c) => sum + c.commands.length, 0);
-      const clonedContextInfo = options.contextInfo ? { ...options.contextInfo } : undefined;
+      const cleanContextInfo = sanitizeInteractiveContextInfo(options.contextInfo);
       const carouselInteractive = proto.Message.InteractiveMessage.create({
         body: proto.Message.InteractiveMessage.Body.create({
           text: `╭───〔 ✦ *${options.botName.toUpperCase()}* ✦ 〕\n│ 🎠 *Interactive Swipe Menu*\n│ 🟢 *Status:* Online 24/7\n│ 🔧 *Prefix:* [ ${options.prefix} ]\n│ 📦 *Commands:* ${totalVisibleCommands || FEI_COMMANDS_CATALOG.length} Ready\n╰─────────────────\n\n➤ Swipe left or right to browse all categories.`,
@@ -9789,7 +9778,7 @@ class WhatsAppService {
           cards,
           messageVersion: 1,
         }),
-        ...(clonedContextInfo ? { contextInfo: clonedContextInfo } : {}),
+        ...(cleanContextInfo ? { contextInfo: cleanContextInfo } : {}),
       });
 
       const messageContent = buildTopLevelInteractiveMessageContent(carouselInteractive);
