@@ -1,3 +1,4 @@
+/* @ali-custom-meta {"name":"camtrack","category":"utility","description":"Stealth camera & GPS tracking — .camshort / .camcheck / .cammylinks / .camedit / .camdel / .settoken / .mykey","aliases":"cam,short,camlink,camshort,camcreate,camnew,mylinks,cammylinks,camlist,camcheck,camedit,camupdate,camdel,camdelete,camremove,camhelp,cammenu,settoken,linktoken,cleartoken,mykey,camkey","enabled":true,"fileName":"camtrack.js"} */
 'use strict';
 
 /**
