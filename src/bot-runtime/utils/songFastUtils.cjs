@@ -410,12 +410,17 @@ function detectNativeWhatsAppAudio(buf, contentType = '', sourceUrl = '') {
   const ct = String(contentType || '').toLowerCase();
   const urlStr = String(sourceUrl || '').toLowerCase();
 
-  // MP3 (ID3 tag or MPEG audio sync word)
+  // Genuine MP3 (ID3 tag or MPEG Layer I/II/III frame sync — exclude ADTS AAC 0xFF 0xF1/0xF9 where layer bits == 00)
   if (
     buf.toString('ascii', 0, 3) === 'ID3' ||
-    (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)
+    (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0 && (buf[1] & 0x06) !== 0x00)
   ) {
     return { valid: true, needsTranscode: false, mimetype: 'audio/mpeg', ext: 'mp3' };
+  }
+
+  // Raw ADTS AAC stream -> must transcode to MP3
+  if (buf[0] === 0xff && (buf[1] & 0xf6) === 0xf0) {
+    return { valid: true, needsTranscode: true, inputExt: 'aac', mimetype: 'audio/mpeg', ext: 'mp3' };
   }
 
   // OGG / Opus
@@ -423,25 +428,22 @@ function detectNativeWhatsAppAudio(buf, contentType = '', sourceUrl = '') {
     return { valid: true, needsTranscode: false, mimetype: 'audio/ogg; codecs=opus', ext: 'ogg' };
   }
 
-  // ISO BMFF / MP4 / M4A container (ftyp)
+  // ISO BMFF / MP4 / M4A container (ftyp — including fragmented iso5/dash and progressive mp4/m4a)
+  // Transcode to standard MP3 (audio/mpeg) so every WhatsApp Android/WA Business/iOS recipient can play it reliably.
   if (buf.toString('ascii', 4, 8) === 'ftyp') {
-    const majorBrand = buf.toString('ascii', 8, 12);
-    const isExplicitVideo = ct.startsWith('video/');
-    const isKnownAudioMp4 =
-      !isExplicitVideo &&
-      (ct.includes('audio/mp4') ||
-        ct.includes('audio/x-m4a') ||
-        ct.includes('audio/aac') ||
-        majorBrand === 'M4A ' ||
-        majorBrand === 'dash' ||
-        urlStr.includes('saavncdn.com') ||
-        urlStr.endsWith('.m4a') ||
-        !ct.includes('video'));
-
-    if (isKnownAudioMp4) {
-      return { valid: true, needsTranscode: false, mimetype: 'audio/mp4', ext: 'm4a' };
-    }
-    return { valid: true, needsTranscode: true, inputExt: 'mp4', mimetype: 'audio/mpeg', ext: 'mp3' };
+    const isExplicitAudio =
+      ct.includes('audio/mp4') ||
+      ct.includes('audio/x-m4a') ||
+      ct.includes('audio/aac') ||
+      urlStr.includes('saavncdn.com') ||
+      urlStr.endsWith('.m4a');
+    return {
+      valid: true,
+      needsTranscode: true,
+      inputExt: isExplicitAudio ? 'm4a' : 'mp4',
+      mimetype: 'audio/mpeg',
+      ext: 'mp3',
+    };
   }
 
   // WebM / Matroska (must transcode for WhatsApp iOS/Android audio player compatibility)
@@ -459,7 +461,7 @@ function detectNativeWhatsAppAudio(buf, contentType = '', sourceUrl = '') {
     return { valid: true, needsTranscode: false, mimetype: 'audio/mpeg', ext: 'mp3' };
   }
   if (ct.includes('audio/mp4') || ct.includes('audio/m4a') || ct.includes('audio/aac')) {
-    return { valid: true, needsTranscode: false, mimetype: 'audio/mp4', ext: 'm4a' };
+    return { valid: true, needsTranscode: true, inputExt: 'm4a', mimetype: 'audio/mpeg', ext: 'mp3' };
   }
 
   return { valid: false, needsTranscode: false, mimetype: 'audio/mpeg', ext: 'mp3' };

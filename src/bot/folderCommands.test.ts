@@ -2128,6 +2128,103 @@ test('.song and ytFallbackAxios recover cleanly via JioSaavn/Audius when YouTube
   }
 });
 
+test('.play and .audio transcode fragmented ftypiso5 M4A streams into standard ID3 MP3 (audio/mpeg) so recipients can play them', async () => {
+  const { createRequire } = await import('module');
+  const { execFileSync } = await import('child_process');
+  const fs = await import('fs');
+  const os = await import('os');
+  const path = await import('path');
+  const req = createRequire(import.meta.url);
+  const ffmpegPath = req('ffmpeg-static');
+  const ytProxy = req('../bot-runtime/utils/ytFallbackAxios.cjs');
+  const axios = req('axios');
+
+  // Generate a tiny real fragmented iso5 AAC M4A buffer matching ytdownloader.tech m4a:140
+  const tmpFragM4a = path.join(os.tmpdir(), `frag-test-${Date.now()}.m4a`);
+  execFileSync(
+    ffmpegPath,
+    [
+      '-y',
+      '-f', 'lavfi',
+      '-i', 'sine=frequency=440:duration=3',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+      '-f', 'mp4',
+      tmpFragM4a,
+    ],
+    { stdio: 'ignore' }
+  );
+  const fragM4aBuf = fs.readFileSync(tmpFragM4a);
+  fs.unlinkSync(tmpFragM4a);
+  assert.ok(fragM4aBuf.length > 4096);
+  assert.equal(fragM4aBuf.toString('ascii', 4, 8), 'ftyp');
+
+  const origGet = axios.get;
+  const origPost = axios.post;
+  axios.post = async (url: string) => {
+    if (String(url) === ytProxy.YTDOWNLOADER_RESOLVE_ENDPOINT) {
+      return {
+        status: 200,
+        data: {
+          videoId: 'testPlayVid1',
+          title: 'Test Playable Track',
+          channel: 'Test Artist',
+          prepared: {
+            views: {
+              'm4a:140': { status: 'ready', saveUrl: '/api/file?token=frag_iso5_tok' },
+            },
+          },
+        },
+      };
+    }
+    throw new Error(`Unexpected POST in .play test: ${url}`);
+  };
+  axios.get = async (url: string) => {
+    const u = String(url);
+    if (u.startsWith('https://www.youtube.com/oembed')) {
+      return { status: 200, data: { title: 'Test Playable Track', author_name: 'Test Artist' } };
+    }
+    if (u === 'https://ytdownloader.tech/api/file?token=frag_iso5_tok') {
+      return { status: 200, headers: { 'content-type': 'audio/mp4' }, data: fragM4aBuf };
+    }
+    if (u.startsWith(ytProxy.TIOO_YT_ENDPOINT)) {
+      throw new Error('skip tioo');
+    }
+    throw new Error(`Unexpected GET in .play test: ${u}`);
+  };
+
+  try {
+    for (const cmdText of [
+      '.play https://www.youtube.com/watch?v=testPlayVid1',
+      '.audio https://www.youtube.com/watch?v=testPlayVid1',
+    ]) {
+      const { sock, sentMessages } = createMockSock('923000000001');
+      const incoming = {
+        key: { id: `play_msg_${Date.now()}`, remoteJid: '120363000000000001@g.us', participant: '923009998888@s.whatsapp.net', fromMe: false },
+        message: { conversation: cmdText },
+      };
+      await handleCommand(cmdText, {
+        sock,
+        senderName: 'Bilal',
+        remoteJid: incoming.key.remoteJid,
+        senderJid: incoming.key.participant,
+        rawMessage: incoming,
+      });
+      const audioMsg = sentMessages.find((m) => Buffer.isBuffer(m.content?.audio));
+      assert.ok(audioMsg, `Expected ${cmdText} to send an audio buffer`);
+      assert.equal(audioMsg.content.mimetype, 'audio/mpeg', `Expected ${cmdText} to send universal audio/mpeg MP3`);
+      assert.equal(audioMsg.content.ptt, false);
+      assert.equal(audioMsg.content.audio.toString('ascii', 0, 3), 'ID3', 'Transcoded audio buffer must be valid ID3 MP3');
+      assert.equal(audioMsg.opts?.quoted?.key?.remoteJid, incoming.key.remoteJid, 'Audio should quote command message cleanly instead of status@broadcast fakevCard');
+    }
+  } finally {
+    axios.get = origGet;
+    axios.post = origPost;
+    ytProxy.resetTiooCircuitBreaker();
+  }
+});
+
 test('.song handles empty query, quoted reply rejections, and missing aliases without throwing FolderCommand errors', async () => {
   const { sock, sentMessages } = createMockSock('923000000001');
   const origSend = sock.sendMessage;

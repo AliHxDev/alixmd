@@ -380,10 +380,7 @@ module.exports = {
       let finalMimetype = 'audio/mpeg';
       let finalExtension = 'mp3';
 
-      if (fileExtension === 'm4a') {
-        finalMimetype = 'audio/mp4';
-        finalExtension = 'm4a';
-      } else if (fileExtension === 'ogg') {
+      if (fileExtension === 'ogg') {
         finalMimetype = 'audio/ogg; codecs=opus';
         finalExtension = 'ogg';
       } else if (fileExtension !== 'mp3') {

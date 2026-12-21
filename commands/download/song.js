@@ -422,22 +422,20 @@ async (sock, mek, m, { from, reply, text }) => {
             provider: currentProvider,
         });
 
-        // STEP 3.5: Zero-FFmpeg native WhatsApp delivery for MP3, AAC-LC MP4/M4A, and OGG!
-        // Only invoke FFmpeg when container/codec is unsupported (e.g. WebM or video-only MP4).
+        // STEP 3.5: Zero-FFmpeg native delivery for real MP3 and OGG/Opus;
+        // transcode all MP4/M4A (including fragmented iso5/dash), AAC, WebM, and WAV to standard MP3 (audio/mpeg).
         let finalBuffer = audioInfo.buf;
         const detected = detectNativeWhatsAppAudio(finalBuffer, audioInfo.ct, audioInfo.url);
         let finalMime = detected.mimetype || 'audio/mpeg';
         let ext = detected.ext || 'mp3';
 
         if (detected.needsTranscode) {
-            try {
-                finalBuffer = await toAudio(finalBuffer, detected.inputExt || 'mp4');
-                finalMime = 'audio/mpeg';
-                ext = 'mp3';
-            } catch {
-                finalMime = 'audio/mp4';
-                ext = 'm4a';
+            finalBuffer = await toAudio(finalBuffer, detected.inputExt || 'mp4');
+            if (!finalBuffer || finalBuffer.length === 0) {
+                throw new Error('Audio transcoding produced an empty MP3 buffer');
             }
+            finalMime = 'audio/mpeg';
+            ext = 'mp3';
         }
 
         const safeFileName = String(title || 'song').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
@@ -445,7 +443,7 @@ async (sock, mek, m, { from, reply, text }) => {
         // Wait up to 350ms max for thumbnail card so card never delays audio delivery
         await raceWithTimeout(cardPromise, 350);
 
-        // STEP 4: Send Audio (retry without fakevCard quote ONLY for non-429 quote errors)
+        // STEP 4: Send Audio quoted cleanly to the command message so recipient clients decode & play reliably
         const audioPayload = {
             audio: finalBuffer,
             mimetype: finalMime,
@@ -458,12 +456,12 @@ async (sock, mek, m, { from, reply, text }) => {
             return /rate[-_\s]?overlimit|too\s+many\s+requests|\b429\b/i.test(String(e?.message || e || ''));
         };
         try {
-            await sock.sendMessage(from, audioPayload, { quoted: fakevCard });
+            await sock.sendMessage(from, audioPayload, mek?.key ? { quoted: mek } : undefined);
         } catch (sendErr) {
-            if (isWaRateLimit(sendErr)) {
+            if (isWaRateLimit(sendErr) || !mek?.key) {
                 throw sendErr;
             }
-            await sock.sendMessage(from, audioPayload, mek?.key ? { quoted: mek } : undefined);
+            await sock.sendMessage(from, audioPayload);
         }
 
     } catch (err) {

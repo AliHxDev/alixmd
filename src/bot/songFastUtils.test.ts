@@ -129,7 +129,7 @@ test('selectBestSaavnSong ranks high-play originals above covers and rejects unr
   assert.equal(scoreSaavnMatch('kesariya arijit', results[1]).isStrongMatch, true);
 });
 
-test('detectNativeWhatsAppAudio skips FFmpeg for native MP3, AAC MP4/M4A, and OGG while flagging WebM/video', () => {
+test('detectNativeWhatsAppAudio skips FFmpeg only for genuine MP3 and OGG while flagging fragmented/progressive MP4, ADTS AAC, and WebM for MP3 transcoding', () => {
   const mp3Buf = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(64)]);
   const mp3Res = detectNativeWhatsAppAudio(mp3Buf, 'audio/mpeg', 'https://cdn.example/a.mp3');
   assert.equal(mp3Res.valid, true);
@@ -137,14 +137,48 @@ test('detectNativeWhatsAppAudio skips FFmpeg for native MP3, AAC MP4/M4A, and OG
   assert.equal(mp3Res.mimetype, 'audio/mpeg');
   assert.equal(mp3Res.ext, 'mp3');
 
-  // JioSaavn AAC-LC in MP4 container (ftyp)
+  // MPEG-1 Layer III frame sync (0xFF 0xFB) must pass natively
+  const mpegSyncBuf = Buffer.alloc(64);
+  mpegSyncBuf[0] = 0xff;
+  mpegSyncBuf[1] = 0xfb;
+  const mpegSyncRes = detectNativeWhatsAppAudio(mpegSyncBuf, '', '');
+  assert.equal(mpegSyncRes.valid, true);
+  assert.equal(mpegSyncRes.needsTranscode, false);
+  assert.equal(mpegSyncRes.mimetype, 'audio/mpeg');
+
+  // Raw ADTS AAC frame sync (0xFF 0xF1) must NOT be misclassified as MP3
+  const adtsBuf = Buffer.alloc(64);
+  adtsBuf[0] = 0xff;
+  adtsBuf[1] = 0xf1;
+  const adtsRes = detectNativeWhatsAppAudio(adtsBuf, '', '');
+  assert.equal(adtsRes.valid, true);
+  assert.equal(adtsRes.needsTranscode, true);
+  assert.equal(adtsRes.inputExt, 'aac');
+  assert.equal(adtsRes.mimetype, 'audio/mpeg');
+
+  // Native OGG/Opus skips FFmpeg
+  const oggBuf = Buffer.concat([Buffer.from('OggS'), Buffer.alloc(64)]);
+  const oggRes = detectNativeWhatsAppAudio(oggBuf, 'audio/ogg; codecs=opus', '');
+  assert.equal(oggRes.valid, true);
+  assert.equal(oggRes.needsTranscode, false);
+  assert.equal(oggRes.mimetype, 'audio/ogg; codecs=opus');
+
+  // Fragmented YouTube DASH MP4 (ftypiso5 / ftypdash) & JioSaavn M4A (ftypisom) MUST transcode to universal MP3
+  const iso5Buf = Buffer.alloc(64);
+  iso5Buf.write('ftypiso5', 4, 'ascii');
+  const iso5Res = detectNativeWhatsAppAudio(iso5Buf, 'audio/mp4', 'https://ytdownloader.tech/api/file?token=abc');
+  assert.equal(iso5Res.valid, true);
+  assert.equal(iso5Res.needsTranscode, true);
+  assert.equal(iso5Res.mimetype, 'audio/mpeg');
+  assert.equal(iso5Res.ext, 'mp3');
+
   const aacMp4Buf = Buffer.alloc(64);
   aacMp4Buf.write('ftypisom', 4, 'ascii');
   const aacRes = detectNativeWhatsAppAudio(aacMp4Buf, 'audio/mp4', 'https://aac.saavncdn.com/abc_160.mp4');
   assert.equal(aacRes.valid, true);
-  assert.equal(aacRes.needsTranscode, false);
-  assert.equal(aacRes.mimetype, 'audio/mp4');
-  assert.equal(aacRes.ext, 'm4a');
+  assert.equal(aacRes.needsTranscode, true);
+  assert.equal(aacRes.mimetype, 'audio/mpeg');
+  assert.equal(aacRes.ext, 'mp3');
 
   // Explicit video/mp4 must still transcode
   const vidRes = detectNativeWhatsAppAudio(aacMp4Buf, 'video/mp4', 'https://cdn.example/clip.mp4');

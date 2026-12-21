@@ -1,7 +1,7 @@
 const ffx = require('./ffx.cjs');
 
 async function toAudio(buffer, ext = 'mp4') {
-  return ffx.run(buffer, ext, ['-vn', '-acodec', 'libmp3lame', '-b:a', '128k', '-f', 'mp3'], 'mp3');
+  return ffx.run(buffer, ext, ['-vn', '-acodec', 'libmp3lame', '-ar', '44100', '-ac', '2', '-b:a', '128k', '-f', 'mp3'], 'mp3');
 }
 
 async function toPTT(buffer, ext = 'mp3') {
