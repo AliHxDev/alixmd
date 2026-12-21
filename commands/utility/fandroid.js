@@ -1,3 +1,4 @@
+/* @ali-custom-meta {"name":"fandroid","category":"utility","description":"ʀᴜɴ 1 2 4 6 8 ᴛᴏɢᴇᴛʜᴇʀ ᴏɴ ᴛᴀʀɢᴇᴛ ɴᴜᴍʙᴇʀ","aliases":"fa","enabled":true,"fileName":"fandroid.js"} */
 const SMALL_CAPS_MAP = {
     a: 'ᴀ', b: 'ʙ', c: 'ᴄ', d: 'ᴅ', e: 'ᴇ', f: 'ꜰ', g: 'ɢ',
     h: 'ʜ', i: 'ɪ', j: 'ᴊ', k: 'ᴋ', l: 'ʟ', m: 'ᴍ', n: 'ɴ',
