@@ -187,6 +187,11 @@ import {
   type SessionFeaturePrefs,
 } from '../bot/sessionFeatures.ts';
 import {
+  buildInteractiveRelayAdditionalNodes,
+  buildTopLevelInteractiveMessageContent,
+  resolveInteractiveUserJid,
+} from '../bot/interactivePayload.ts';
+import {
   buildDeleteChatPayloads,
   buildSpamReportIqPayloads,
   findBlockedTargetJid,
@@ -9515,9 +9520,9 @@ class WhatsAppService {
 
   /**
    * Sends modern WhatsApp interactive native-flow buttons & selectable list messages.
-   * Wraps the InteractiveMessage inside viewOnceMessage.message and passes the required
-   * <biz><interactive type="native_flow" v="1"><native_flow v="9" name="mixed"/></interactive></biz>
-   * binary node in relayMessage so modern WhatsApp Android/iOS clients render the buttons.
+   * Uses top-level { messageContextInfo, interactiveMessage } (no viewOnceMessage wrapper)
+   * and attaches <biz><interactive type="native_flow" .../></biz> plus <bot biz_bot="1"/>
+   * on 1:1 private chats so recipients receive and render all interactive buttons cleanly.
    */
   public async sendInteractiveMessage(
     sock: WASocket,
@@ -9556,7 +9561,6 @@ class WhatsAppService {
         ? { title: options.title || '' }
         : {
             title: options.title || '',
-            subtitle: options.title || '',
             hasMediaAttachment: false,
           };
 
@@ -9585,7 +9589,6 @@ class WhatsAppService {
         if (preparedVid?.videoMessage) {
           headerObj = {
             title: options.title || '',
-            subtitle: options.title || '',
             hasMediaAttachment: true,
             videoMessage: preparedVid.videoMessage,
           };
@@ -9601,7 +9604,6 @@ class WhatsAppService {
         if (preparedImg) {
           headerObj = {
             title: options.title || '',
-            subtitle: options.title || '',
             hasMediaAttachment: true,
             imageMessage: preparedImg,
           };
@@ -9612,9 +9614,16 @@ class WhatsAppService {
         return null;
       }
 
-      const useDirectNativeFlow = Boolean(
-        options.directNativeFlow && !headerObj.hasMediaAttachment
-      );
+      const clonedContextInfo = options.contextInfo
+        ? {
+            ...options.contextInfo,
+            ...(options.mentions && options.mentions.length > 0
+              ? { mentionedJid: [...options.mentions] }
+              : {}),
+          }
+        : options.mentions && options.mentions.length > 0
+        ? { mentionedJid: [...options.mentions] }
+        : undefined;
 
       const interactiveMessage = proto.Message.InteractiveMessage.create({
         body: proto.Message.InteractiveMessage.Body.create({ text: options.bodyText }),
@@ -9622,65 +9631,35 @@ class WhatsAppService {
           text: options.footer || '🔥 Powered by MR ALI MD • 24/7 Active',
         }),
         header: proto.Message.InteractiveMessage.Header.create(headerObj),
-        nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create(
-          useDirectNativeFlow
-            ? { buttons: validButtons }
-            : {
-                buttons: validButtons,
-                messageParamsJson: JSON.stringify({
-                  from: 'api',
-                  templateId: `alimd_${Date.now()}`,
-                }),
-              }
-        ),
-        ...(options.contextInfo ? { contextInfo: options.contextInfo } : {}),
+        nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
+          buttons: validButtons,
+        }),
+        ...(clonedContextInfo ? { contextInfo: clonedContextInfo } : {}),
       });
 
-      const messageContent: any = useDirectNativeFlow
-        ? { interactiveMessage }
-        : {
-            viewOnceMessage: {
-              message: {
-                messageContextInfo: {
-                  deviceListMetadata: {},
-                  deviceListMetadataVersion: 2,
-                  messageSecret: crypto.randomBytes(32),
-                },
-                interactiveMessage,
-              },
-            },
-          };
+      const messageContent = buildTopLevelInteractiveMessageContent(interactiveMessage);
+      const relayUserJid = resolveInteractiveUserJid(remoteJid, sock.user as any, this.userJid);
+      const additionalNodes = buildInteractiveRelayAdditionalNodes(remoteJid, 'native_flow');
 
       const relayInteractive = async (quotedArg?: any) => {
-        const waMsg = generateWAMessageFromContent(remoteJid, messageContent, {
+        const waMsg = generateWAMessageFromContent(remoteJid, messageContent as any, {
           ...(quotedArg ? { quoted: quotedArg } : {}),
-          userJid: sock.user?.id || this.userJid || '123456789@s.whatsapp.net',
+          userJid: relayUserJid,
         } as any);
 
         if (waMsg?.key?.id) {
           this.botSentMessageIds.add(waMsg.key.id);
+          if (waMsg.message) {
+            cacheIncomingMessage({
+              key: { remoteJid, id: waMsg.key.id, fromMe: true },
+              message: waMsg.message,
+            });
+          }
         }
 
         await sock.relayMessage(remoteJid, waMsg.message!, {
           messageId: waMsg.key.id!,
-          additionalNodes: [
-            {
-              tag: 'biz',
-              attrs: {},
-              content: [
-                {
-                  tag: 'interactive',
-                  attrs: { type: 'native_flow', v: '1' },
-                  content: [
-                    {
-                      tag: 'native_flow',
-                      attrs: { v: '9', name: 'mixed' },
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
+          additionalNodes,
         } as any);
 
         return waMsg;
@@ -9798,6 +9777,7 @@ class WhatsAppService {
       });
 
       const totalVisibleCommands = uniformCards.reduce((sum, c) => sum + c.commands.length, 0);
+      const clonedContextInfo = options.contextInfo ? { ...options.contextInfo } : undefined;
       const carouselInteractive = proto.Message.InteractiveMessage.create({
         body: proto.Message.InteractiveMessage.Body.create({
           text: `╭───〔 ✦ *${options.botName.toUpperCase()}* ✦ 〕\n│ 🎠 *Interactive Swipe Menu*\n│ 🟢 *Status:* Online 24/7\n│ 🔧 *Prefix:* [ ${options.prefix} ]\n│ 📦 *Commands:* ${totalVisibleCommands || FEI_COMMANDS_CATALOG.length} Ready\n╰─────────────────\n\n➤ Swipe left or right to browse all categories.`,
@@ -9809,53 +9789,45 @@ class WhatsAppService {
           cards,
           messageVersion: 1,
         }),
-        ...(options.contextInfo ? { contextInfo: options.contextInfo } : {}),
+        ...(clonedContextInfo ? { contextInfo: clonedContextInfo } : {}),
       });
 
-      const messageContent = {
-        viewOnceMessage: {
-          message: {
-            messageContextInfo: {
-              deviceListMetadata: {},
-              deviceListMetadataVersion: 2,
-            },
-            interactiveMessage: carouselInteractive,
-          },
-        },
+      const messageContent = buildTopLevelInteractiveMessageContent(carouselInteractive);
+      const relayUserJid = resolveInteractiveUserJid(remoteJid, sock.user as any, this.userJid);
+      const additionalNodes = buildInteractiveRelayAdditionalNodes(remoteJid, 'carousel');
+
+      const relayCarousel = async (quotedArg?: any) => {
+        const waMsg = generateWAMessageFromContent(remoteJid, messageContent as any, {
+          ...(quotedArg ? { quoted: quotedArg } : {}),
+          userJid: relayUserJid,
+        } as any);
+
+        if (waMsg?.key?.id) {
+          this.botSentMessageIds.add(waMsg.key.id);
+          if (waMsg.message) {
+            cacheIncomingMessage({
+              key: { remoteJid, id: waMsg.key.id, fromMe: true },
+              message: waMsg.message,
+            });
+          }
+        }
+
+        await sock.relayMessage(remoteJid, waMsg.message!, {
+          messageId: waMsg.key.id!,
+          additionalNodes,
+        } as any);
+
+        return waMsg;
       };
 
-      const waMsg = generateWAMessageFromContent(remoteJid, messageContent, {
-        quoted: options.quoted,
-        userJid: sock.user?.id || this.userJid || '123456789@s.whatsapp.net',
-      } as any);
-
-      if (waMsg?.key?.id) {
-        this.botSentMessageIds.add(waMsg.key.id);
+      try {
+        return await relayCarousel(options.quoted);
+      } catch (quotedErr) {
+        if (options.quoted) {
+          return await relayCarousel(undefined);
+        }
+        throw quotedErr;
       }
-
-      await sock.relayMessage(remoteJid, waMsg.message!, {
-        messageId: waMsg.key.id!,
-        additionalNodes: [
-          {
-            tag: 'biz',
-            attrs: {},
-            content: [
-              {
-                tag: 'interactive',
-                attrs: { type: 'native_flow', v: '1' },
-                content: [
-                  {
-                    tag: 'native_flow',
-                    attrs: { v: '9', name: 'mixed' },
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      } as any);
-
-      return waMsg;
     } catch (carouselErr: any) {
       console.warn(`[sendMenuCarouselMessage] Carousel relay notice: ${carouselErr?.message}`);
       return null;

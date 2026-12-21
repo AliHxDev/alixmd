@@ -510,6 +510,10 @@ export function sanitizeOutgoingMessageProto(
     message?.lottieStickerMessage ||
     message?.stickerMessage ||
     message?.messageContextInfo?.messageAssociation ||
+    message?.interactiveMessage?.header?.hasMediaAttachment ||
+    message?.interactiveMessage?.header?.imageMessage ||
+    message?.interactiveMessage?.header?.videoMessage ||
+    message?.interactiveMessage?.carouselMessage ||
     message?.viewOnceMessage?.message?.interactiveMessage?.header?.hasMediaAttachment ||
     message?.viewOnceMessage?.message?.interactiveMessage?.header?.imageMessage ||
     message?.viewOnceMessage?.message?.interactiveMessage?.header?.videoMessage

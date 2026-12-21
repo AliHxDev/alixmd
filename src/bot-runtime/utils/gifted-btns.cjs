@@ -37,10 +37,25 @@ const buttons = {
   }),
 };
 
+function isPrivateChatJid(jid) {
+  const clean = String(jid || '').trim().toLowerCase();
+  if (!clean) return false;
+  return (
+    !clean.endsWith('@g.us') &&
+    !clean.endsWith('@broadcast') &&
+    !clean.endsWith('@newsletter') &&
+    clean !== 'status@broadcast'
+  );
+}
+
 async function sendInteractiveMessage(sock, jid, content, opts = {}) {
   try {
     if (gifted && typeof gifted.sendInteractiveMessage === 'function') {
-      return await gifted.sendInteractiveMessage(sock, jid, content, opts);
+      const payload =
+        content && typeof content === 'object' && content.aimode === undefined && isPrivateChatJid(jid)
+          ? { ...content, aimode: true }
+          : content;
+      return await gifted.sendInteractiveMessage(sock, jid, payload, opts);
     }
   } catch {}
   const text = content?.text || content?.caption || '';
@@ -54,7 +69,11 @@ async function sendInteractiveMessage(sock, jid, content, opts = {}) {
 async function sendButtons(sock, jid, content, opts = {}) {
   try {
     if (gifted && typeof gifted.sendButtons === 'function') {
-      return await gifted.sendButtons(sock, jid, content, opts);
+      const payload =
+        content && typeof content === 'object' && content.aimode === undefined && isPrivateChatJid(jid)
+          ? { ...content, aimode: true }
+          : content;
+      return await gifted.sendButtons(sock, jid, payload, opts);
     }
   } catch {}
   return sock.sendMessage(jid, { text: content?.text || '' }, opts);
