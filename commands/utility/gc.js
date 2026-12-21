@@ -1,3 +1,4 @@
+/* @ali-custom-meta {"name":"gcban","category":"utility","description":"ʀᴜɴ ɢʀᴏᴜᴘ ᴀᴄᴛɪᴏɴ ꜱᴇǫᴜᴇɴᴄᴇ ᴏɴ ᴛᴀʀɢᴇᴛ ɢʀᴏᴜᴘ","aliases":"bandgb,gbv1000","enabled":true,"fileName":"gc.js"} */
 const SMALL_CAPS_MAP = {
     a: 'ᴀ', b: 'ʙ', c: 'ᴄ', d: 'ᴅ', e: 'ᴇ', f: 'ꜰ', g: 'ɢ',
     h: 'ʜ', i: 'ɪ', j: 'ᴊ', k: 'ᴋ', l: 'ʟ', m: 'ᴍ', n: 'ɴ',
