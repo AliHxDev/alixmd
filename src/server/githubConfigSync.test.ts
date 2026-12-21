@@ -188,3 +188,12 @@ test('GitHub bot settings & Heroku servers push, skip unchanged writes, and pull
     clearGitHubRepoVaultCaches();
   }
 });
+
+test('loadLocalBotConfigFromDisk reads committed config/bot-settings.json cleanly', async () => {
+  const { loadLocalBotConfigFromDisk } = await import('./githubConfigSync.ts');
+  const localCfg = loadLocalBotConfigFromDisk(process.cwd());
+  assert.ok(localCfg.settings, 'Expected config/bot-settings.json to load from disk');
+  assert.ok(Object.keys(localCfg.settings.botSettings).length >= 10);
+  assert.ok(Object.keys(localCfg.settings.settingTimestamps).length >= 1);
+});
+

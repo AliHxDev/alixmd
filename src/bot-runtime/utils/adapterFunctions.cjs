@@ -7,9 +7,12 @@ function isUrl(val) {
 }
 
 async function getBuffer(url, options = {}) {
+  const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : 20 * 1024 * 1024;
   const res = await axios.get(url, {
     responseType: 'arraybuffer',
     timeout: options.timeout || 25000,
+    maxContentLength: maxBytes,
+    maxBodyLength: maxBytes,
     headers: {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
       ...(options.headers || {}),

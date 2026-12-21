@@ -19,6 +19,8 @@ async function generateSpeech(text, lang = 'en') {
   const res = await axios.get(url, {
     responseType: 'arraybuffer',
     timeout: 20000,
+    maxContentLength: 5 * 1024 * 1024,
+    maxBodyLength: 5 * 1024 * 1024,
     headers: { 'User-Agent': 'Mozilla/5.0' },
   });
   return Buffer.from(res.data);

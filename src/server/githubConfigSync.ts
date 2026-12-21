@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import {
   githubRepoGetFileWithConfig,
   githubRepoPutFileWithConfig,
@@ -151,6 +153,54 @@ export function isGitHubConfigSyncActive(
   env: NodeJS.ProcessEnv = process.env
 ): boolean {
   return isGitHubCommandsSyncActive(settings, env);
+}
+
+/**
+ * Loads committed `config/bot-settings.json` (and optional `config/heroku-servers.json`)
+ * directly from local disk so saved settings restore instantaneously on every restart,
+ * even if GitHub API is slow, unreachable, or env tokens aren't set.
+ */
+export function loadLocalBotConfigFromDisk(
+  rootDir = process.cwd()
+): { settings: GitHubBotSettingsPayload | null; servers: GitHubHerokuServersPayload | null } {
+  let settings: GitHubBotSettingsPayload | null = null;
+  let servers: GitHubHerokuServersPayload | null = null;
+
+  try {
+    const settingsPath = path.join(rootDir, GITHUB_BOT_SETTINGS_PATH);
+    if (fs.existsSync(settingsPath)) {
+      const json = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as Partial<GitHubBotSettingsPayload>;
+      if (json && typeof json.botSettings === 'object' && json.botSettings !== null) {
+        settings = buildPortableBotSettingsPayload(
+          json.botSettings as Record<string, string>,
+          (json.settingTimestamps || {}) as Record<string, number>,
+          Number(json.updatedAt || Date.now())
+        );
+      }
+    }
+  } catch {}
+
+  try {
+    const serversPath = path.join(rootDir, GITHUB_HEROKU_SERVERS_PATH);
+    if (fs.existsSync(serversPath)) {
+      const json = JSON.parse(fs.readFileSync(serversPath, 'utf8')) as Partial<GitHubHerokuServersPayload>;
+      if (json && Array.isArray(json.workers)) {
+        const workers = normalizeUrlList(json.workers);
+        const strategy: 'least_loaded' | 'fill_local_first' =
+          json.strategy === 'fill_local_first' ? 'fill_local_first' : 'least_loaded';
+        const explicitEmpty = Boolean(json.explicitEmpty && workers.length === 0);
+        servers = {
+          version: 1,
+          updatedAt: Number(json.updatedAt || Date.now()),
+          workers,
+          strategy,
+          explicitEmpty,
+        };
+      }
+    }
+  } catch {}
+
+  return { settings, servers };
 }
 
 export async function pullBotConfigFromGitHub(

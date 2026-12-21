@@ -8,7 +8,12 @@ async function fetchEmix(e1, e2) {
     for (const pair of [`${u1}_${u2}`, `${u2}_${u1}`]) {
       const url = `https://www.gstatic.com/android/keyboard/emojikitchen/${d}/u${pair.replace(/_/g, '/u')}.png`;
       try {
-        const res = await axios.get(url, { responseType: 'arraybuffer', timeout: 8000 });
+        const res = await axios.get(url, {
+          responseType: 'arraybuffer',
+          timeout: 8000,
+          maxContentLength: 5 * 1024 * 1024,
+          maxBodyLength: 5 * 1024 * 1024,
+        });
         if (res.status === 200) return Buffer.from(res.data);
       } catch {}
     }

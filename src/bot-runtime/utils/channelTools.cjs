@@ -1055,6 +1055,8 @@ async function downloadChannelPictureBuffer(picUrl) {
     const imgRes = await axios.get(picUrl, {
       responseType: 'arraybuffer',
       timeout: 2400,
+      maxContentLength: 5 * 1024 * 1024,
+      maxBodyLength: 5 * 1024 * 1024,
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',

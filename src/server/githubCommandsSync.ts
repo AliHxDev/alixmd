@@ -965,7 +965,7 @@ export async function hydrateCommandsFromGitHubRepo(options?: {
 
   const rootDir = options?.rootDir || process.cwd();
   const timeoutMs = options?.timeoutMs ?? 12_000;
-  const maxDownloads = Math.max(1, options?.maxDownloads ?? 60);
+  const maxDownloads = Math.max(1, options?.maxDownloads ?? 250);
   const treeRes = await githubRepoListTreeWithConfig(vaultCfg, timeoutMs);
   if (!treeRes.ok) {
     return {
@@ -1029,35 +1029,43 @@ export async function hydrateCommandsFromGitHubRepo(options?: {
     explicitBranch: true,
   };
 
-  for (const item of toDownload.slice(0, maxDownloads)) {
-    try {
-      const fileRes = await githubRepoGetFileWithConfig(item.relPath, fetchCfg, timeoutMs);
-      if (!fileRes.exists || typeof fileRes.content !== 'string' || !fileRes.content.trim()) {
+  const downloadSlice = toDownload.slice(0, maxDownloads);
+  const downloadConcurrency = Math.min(4, Math.max(1, downloadSlice.length));
+  let dlCursor = 0;
+  const downloadWorker = async () => {
+    while (dlCursor < downloadSlice.length) {
+      const idx = dlCursor++;
+      const item = downloadSlice[idx];
+      try {
+        const fileRes = await githubRepoGetFileWithConfig(item.relPath, fetchCfg, timeoutMs);
+        if (!fileRes.exists || typeof fileRes.content !== 'string' || !fileRes.content.trim()) {
+          failedCount++;
+          continue;
+        }
+        const syntax = verifyGeneratedCommandModuleSyntax(fileRes.content);
+        if (!syntax.valid) {
+          failedCount++;
+          continue;
+        }
+        const saved = writeLocalCommandFile(item.relPath, fileRes.content, rootDir);
+        if (!saved) {
+          failedCount++;
+          continue;
+        }
+        const parts = item.relPath.split('/');
+        hydratedFiles.push({
+          relPath: item.relPath,
+          category: sanitizeCommandFolderCategory(parts[1] || 'general'),
+          fileName: parts[2] || 'command.js',
+          content: fileRes.content,
+          action: item.existedLocally ? 'updated' : 'added',
+        });
+      } catch {
         failedCount++;
-        continue;
       }
-      const syntax = verifyGeneratedCommandModuleSyntax(fileRes.content);
-      if (!syntax.valid) {
-        failedCount++;
-        continue;
-      }
-      const saved = writeLocalCommandFile(item.relPath, fileRes.content, rootDir);
-      if (!saved) {
-        failedCount++;
-        continue;
-      }
-      const parts = item.relPath.split('/');
-      hydratedFiles.push({
-        relPath: item.relPath,
-        category: sanitizeCommandFolderCategory(parts[1] || 'general'),
-        fileName: parts[2] || 'command.js',
-        content: fileRes.content,
-        action: item.existedLocally ? 'updated' : 'added',
-      });
-    } catch {
-      failedCount++;
     }
-  }
+  };
+  await Promise.all(Array.from({ length: downloadConcurrency }, () => downloadWorker()));
 
   return {
     configured: true,

@@ -388,6 +388,8 @@ async function generateLiveImage(promptText, config = {}) {
       const r = await axios.get(imgUrl, {
         responseType: 'arraybuffer',
         timeout: 15000,
+        maxContentLength: 15 * 1024 * 1024,
+        maxBodyLength: 15 * 1024 * 1024,
         headers: { 'User-Agent': STD_UA },
       });
       if (r.data && r.data.byteLength > 500) {
@@ -2156,7 +2158,12 @@ async function handleApiIntercept(urlStr, config = {}) {
       const memeRes = await axios.get('https://meme-api.com/gimme', { timeout: 12000 });
       const imgUrl = memeRes.data?.url;
       if (imgUrl && config?.responseType === 'arraybuffer') {
-        const imgBufRes = await axios.get(imgUrl, { responseType: 'arraybuffer', timeout: 15000 });
+        const imgBufRes = await axios.get(imgUrl, {
+          responseType: 'arraybuffer',
+          timeout: 15000,
+          maxContentLength: 15 * 1024 * 1024,
+          maxBodyLength: 15 * 1024 * 1024,
+        });
         return {
           status: 200,
           headers: { 'content-type': imgBufRes.headers?.['content-type'] || 'image/jpeg' },
@@ -2180,7 +2187,12 @@ async function handleApiIntercept(urlStr, config = {}) {
       list.map((it) => (typeof it === 'string' ? it : it.image_url || it.images?.large || it.image)).find(Boolean) ||
       `${POLLINATIONS_IMG_BASE}${encodeURIComponent(country + ' portrait photography')}?width=768&height=768&nologo=true`;
     if (config?.responseType === 'arraybuffer') {
-      const imgBufRes = await axios.get(firstUrl, { responseType: 'arraybuffer', timeout: 15000 });
+      const imgBufRes = await axios.get(firstUrl, {
+        responseType: 'arraybuffer',
+        timeout: 15000,
+        maxContentLength: 15 * 1024 * 1024,
+        maxBodyLength: 15 * 1024 * 1024,
+      });
       return {
         status: 200,
         headers: { 'content-type': imgBufRes.headers?.['content-type'] || 'image/jpeg' },

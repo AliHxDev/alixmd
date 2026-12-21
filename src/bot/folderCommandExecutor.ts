@@ -46,6 +46,86 @@ import {
 
 const require = createRequire(import.meta.url);
 const commandFileSourceCache = new Map<string, string>();
+const MAX_COMMAND_SOURCE_CACHE_ENTRIES = 120;
+
+const HEAVY_COMMAND_CATEGORIES = new Set([
+  'download',
+  'downloader',
+  'media',
+  'video',
+  'audio',
+  'sticker',
+  'converter',
+  'convert',
+  'image',
+  'ai',
+  'canvas',
+  'logo',
+  'maker',
+  'ephoto',
+  'textpro',
+  'photooxy',
+]);
+
+const HEAVY_COMMAND_NAME_RE =
+  /^(play|song|mp3|mp4|yt|ytmp3|ytmp4|ytv|yta|video|audio|music|tiktok|tt|ig|insta|instagram|fb|facebook|twitter|x|pinterest|pin|mediafire|gdrive|terabox|apk|sticker|s|steal|take|wm|toimg|tovideo|togif|tomp3|toaudio|tovn|ptt|hd|remini|enhance|upscale|removebg|rmbg|bg|blur|crop|resize|convert|bass|slow|fast|nightcore|reverse|robot|deep|chipmunk|earrape|volume|trim|cut|compress|gif|qc|quotly|brat|ss|ssweb|screenshot|img|image|aiimg|dalle|imagine|flux|anim|anime|meme|trigger|triggered|wasted|jail|wanted|rip|burn|trash|hitler|ship|tweet|ytcomment|emix|mix|tts|say|speak)/i;
+
+function isLowRamRuntime(): boolean {
+  const envMemMb = Number(process.env.WEB_MEMORY || process.env.MEMORY_LIMIT_MB || 0);
+  if (envMemMb > 0) return envMemMb <= 640;
+  if (process.env.DYNO) return true;
+  return false;
+}
+
+const MAX_CONCURRENT_HEAVY_COMMANDS = isLowRamRuntime() ? 2 : 4;
+let activeHeavyCommands = 0;
+const heavyCommandQueue: Array<() => void> = [];
+
+function acquireHeavyCommandSlot(): Promise<void> {
+  if (activeHeavyCommands < MAX_CONCURRENT_HEAVY_COMMANDS) {
+    activeHeavyCommands++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    heavyCommandQueue.push(() => {
+      activeHeavyCommands++;
+      resolve();
+    });
+  });
+}
+
+function releaseHeavyCommandSlot(): void {
+  activeHeavyCommands = Math.max(0, activeHeavyCommands - 1);
+  if (activeHeavyCommands < MAX_CONCURRENT_HEAVY_COMMANDS && heavyCommandQueue.length > 0) {
+    const next = heavyCommandQueue.shift();
+    if (next) next();
+  }
+}
+
+export function isHeavyFolderCommand(cmd: Pick<FolderLoadedCommand, 'name' | 'category'>, commandName?: string): boolean {
+  const cat = String(cmd?.category || '').trim().toLowerCase();
+  if (HEAVY_COMMAND_CATEGORIES.has(cat)) return true;
+  const n = String(commandName || cmd?.name || '').trim().toLowerCase();
+  return HEAVY_COMMAND_NAME_RE.test(n);
+}
+
+function triggerPostHeavyCommandMemoryRelief(): void {
+  try {
+    const mem = process.memoryUsage();
+    const rssMb = mem.rss / (1024 * 1024);
+    const heapMb = mem.heapUsed / (1024 * 1024);
+    const lowRam = isLowRamRuntime();
+    const shouldRelieve = lowRam ? rssMb >= 310 || heapMb >= 165 : rssMb >= 700 || heapMb >= 380;
+    if (!shouldRelieve) return;
+    if (commandFileSourceCache.size > 40) {
+      commandFileSourceCache.clear();
+    }
+    const gcFn = (globalThis as { gc?: () => void }).gc;
+    if (typeof gcFn === 'function') {
+      gcFn();
+    }
+  } catch {}
+}
 
 function getFolderCommandFullSource(cmd: FolderLoadedCommand): string {
   const execSrc = String(cmd?.execute || '');
@@ -58,8 +138,9 @@ function getFolderCommandFullSource(cmd: FolderLoadedCommand): string {
     } catch {
       fileSrc = '';
     }
-    if (commandFileSourceCache.size > 500) {
-      commandFileSourceCache.clear();
+    if (commandFileSourceCache.size >= MAX_COMMAND_SOURCE_CACHE_ENTRIES) {
+      const oldestKey = commandFileSourceCache.keys().next().value;
+      if (oldestKey !== undefined) commandFileSourceCache.delete(oldestKey);
     }
     commandFileSourceCache.set(fp, fileSrc);
   }
@@ -1706,18 +1787,30 @@ export async function executeFolderCommand(
 
   const sessionNumber = normalizeNum(ownerPhone || botNum) || 'primary';
 
-  const result = await withTimeout(
-    rt.sessionContext.runWithSession(
-      {
-        number: sessionNumber,
-        sock: proxiedSock,
-        getSock: () => proxiedSock,
-      },
-      async () => cmd.execute(proxiedSock, msg, args, extra)
-    ),
-    45_000,
-    `Command "${commandName || cmd.name}" timed out after 45s. Please try again.`
-  );
+  const isHeavyCmd = isHeavyFolderCommand(cmd, commandName);
+  if (isHeavyCmd) {
+    await acquireHeavyCommandSlot();
+  }
+  let result: any;
+  try {
+    result = await withTimeout(
+      rt.sessionContext.runWithSession(
+        {
+          number: sessionNumber,
+          sock: proxiedSock,
+          getSock: () => proxiedSock,
+        },
+        async () => cmd.execute(proxiedSock, msg, args, extra)
+      ),
+      45_000,
+      `Command "${commandName || cmd.name}" timed out after 45s. Please try again.`
+    );
+  } finally {
+    if (isHeavyCmd) {
+      releaseHeavyCommandSlot();
+      triggerPostHeavyCommandMemoryRelief();
+    }
+  }
 
   if (typeof result === 'string' && result.trim() && capturedText === null && !proxiedSock?.sendMessage) {
     if (activeTenantBrand) {

@@ -32,21 +32,36 @@ async function getMeme() {
 
 async function getMemeImage(template, topText, bottomText) {
   const url = `https://api.memegen.link/images/${encodeURIComponent(template || 'drake')}/${encodeURIComponent(topText || '_')}/${encodeURIComponent(bottomText || '_')}.png`;
-  const r = await axios.get(url, { responseType: 'arraybuffer', timeout: 15000 });
+  const r = await axios.get(url, {
+    responseType: 'arraybuffer',
+    timeout: 15000,
+    maxContentLength: 15 * 1024 * 1024,
+    maxBodyLength: 15 * 1024 * 1024,
+  });
   return Buffer.from(r.data);
 }
 
 async function getCardImage(endpoint, avatarUrl, params = {}) {
   const q = new URLSearchParams({ avatar: avatarUrl || '', ...params }).toString();
   const url = `https://some-random-api.com/canvas/${endpoint}?${q}`;
-  const r = await axios.get(url, { responseType: 'arraybuffer', timeout: 20000 });
+  const r = await axios.get(url, {
+    responseType: 'arraybuffer',
+    timeout: 20000,
+    maxContentLength: 15 * 1024 * 1024,
+    maxBodyLength: 15 * 1024 * 1024,
+  });
   return Buffer.from(r.data);
 }
 
 async function screenshotWebsite(url) {
   const target = /^https?:\/\//i.test(url) ? url : `https://${url}`;
   const apiUrl = `https://image.thum.io/get/width/1280/crop/720/noanimate/${target}`;
-  const r = await axios.get(apiUrl, { responseType: 'arraybuffer', timeout: 25000 });
+  const r = await axios.get(apiUrl, {
+    responseType: 'arraybuffer',
+    timeout: 25000,
+    maxContentLength: 15 * 1024 * 1024,
+    maxBodyLength: 15 * 1024 * 1024,
+  });
   return Buffer.from(r.data);
 }
 

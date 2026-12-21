@@ -4,12 +4,22 @@ const ffx = require('./ffx.cjs');
 async function fetchGif(urlOrCategory) {
   const str = String(urlOrCategory || '').trim();
   if (/^https?:\/\//i.test(str)) {
-    const res = await axios.get(str, { responseType: 'arraybuffer', timeout: 20000 });
+    const res = await axios.get(str, {
+      responseType: 'arraybuffer',
+      timeout: 20000,
+      maxContentLength: 15 * 1024 * 1024,
+      maxBodyLength: 15 * 1024 * 1024,
+    });
     return Buffer.from(res.data);
   }
   const r = await axios.get(`https://api.waifu.pics/sfw/${encodeURIComponent(str || 'hug')}`, { timeout: 10000 });
   if (!r.data?.url) throw new Error('No GIF found');
-  const bufRes = await axios.get(r.data.url, { responseType: 'arraybuffer', timeout: 20000 });
+  const bufRes = await axios.get(r.data.url, {
+    responseType: 'arraybuffer',
+    timeout: 20000,
+    maxContentLength: 15 * 1024 * 1024,
+    maxBodyLength: 15 * 1024 * 1024,
+  });
   return Buffer.from(bufRes.data);
 }
 

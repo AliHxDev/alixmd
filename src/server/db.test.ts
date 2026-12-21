@@ -1469,3 +1469,46 @@ test('restoreSettingsSnapshot with allowUntimestampedOverwrite=false preserves s
   }
 });
 
+test('restoreCommandPersistenceSnapshot preserves uploaded is_js custom commands when empty authoritative sync arrives', () => {
+  const dbPath = path.join(os.tmpdir(), `ali-md-cmd-empty-guard-${Date.now()}.sqlite`);
+  const db = new BotDatabase(dbPath);
+  try {
+    db.createCommand({
+      name: 'myuploadedcmd',
+      description: 'Uploaded JS command',
+      category: 'utility',
+      response: 'ok',
+      aliases: 'muc',
+      enabled: true,
+      source_code: 'module.exports = { name: "myuploadedcmd", async execute() {} };',
+      file_name: 'myuploadedcmd.js',
+      is_js: true,
+    });
+    assert.ok(db.getCommandByName('myuploadedcmd'));
+
+    // Empty snapshot with replaceCustomCommands: true must NOT wipe uploaded JS command
+    db.restoreCommandPersistenceSnapshot(
+      {
+        customCommands: [],
+        deletedCustomCommands: [],
+      },
+      { replaceCustomCommands: true }
+    );
+    assert.ok(db.getCommandByName('myuploadedcmd'), 'Uploaded JS command must survive empty authoritative sync');
+
+    // Explicit tombstone MUST remove it
+    db.restoreCommandPersistenceSnapshot(
+      {
+        customCommands: [],
+        deletedCustomCommands: [{ name: 'myuploadedcmd', deletedAt: Date.now() + 1000 }],
+      },
+      { replaceCustomCommands: true }
+    );
+    assert.equal(db.getCommandByName('myuploadedcmd'), null);
+  } finally {
+    db.close();
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(`${dbPath}${suffix}`)) fs.unlinkSync(`${dbPath}${suffix}`);
+    }
+  }
+});

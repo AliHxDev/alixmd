@@ -1869,6 +1869,7 @@ export class BotDatabase {
             WHERE id = ?
           `);
 
+          const incomingCustomEmpty = snapshot.customCommands.length === 0;
           for (const row of allExisting) {
             const lower = String(row.name || '').toLowerCase();
             if (!lower || incomingNames.has(lower) || deletedSet.has(lower)) continue;
@@ -1890,6 +1891,8 @@ export class BotDatabase {
                 row.id
               );
             } else {
+              // Guard: never wipe uploaded JS commands when an empty snapshot arrives (e.g. freshly restarted Primary before hydration)
+              if (incomingCustomEmpty && row.is_js === 1) continue;
               delRowStmt.run(row.id);
             }
           }

@@ -77,6 +77,7 @@ import {
 } from './githubCommandsSync.ts';
 import {
   isGitHubConfigSyncActive,
+  loadLocalBotConfigFromDisk,
   pullBotConfigFromGitHub,
   pushBotSettingsToGitHub,
 } from './githubConfigSync.ts';
@@ -1499,6 +1500,9 @@ class WhatsAppService {
   private supabaseServersPullVerified = false;
   private supabaseServersExplicitEmpty = false;
   private hasUnsyncedGitHubCommands = false;
+  private githubCommandsHydratePromise: Promise<number> | null = null;
+  private githubCommandsHydrateSettled = false;
+  private inFlightWaVersionPromise: Promise<[number, number, number]> | null = null;
   private inFlightLazyStatePull: Promise<boolean> | null = null;
   private lastLazyStatePullAt = 0;
   private sessionsBootstrapSettled = false;
@@ -2686,14 +2690,33 @@ class WhatsAppService {
         sessionCloudSync.setWorkerNodeFlag(true);
       }
 
-      // 2. Fast GitHub Config + Built-in Heroku Servers + Supabase Permanent Restore:
-      //    Read tiny GitHub config/bot-settings.json & config/heroku-servers.json in parallel
-      //    so settings & servers restore ultra-fast with minimal/zero load on Supabase.
+      // 2. Fast Local Disk + GitHub Config + Built-in Heroku Servers + Supabase Permanent Restore:
+      //    Immediately hydrate committed config/bot-settings.json from local disk so saved settings
+      //    restore in <1ms even when GitHub API is slow/unconfigured, then fetch remote updates in PARALLEL.
       let earlyNodeScope = this.getSupabaseNodeScope();
+      if (!isExplicitWorker) {
+        const localDiskCfg = loadLocalBotConfigFromDisk(process.cwd());
+        if (localDiskCfg.settings) {
+          const appliedLocal = botDb.restoreSettingsSnapshot(localDiskCfg.settings.botSettings, {
+            settingTimestamps: localDiskCfg.settings.settingTimestamps,
+            allowUntimestampedOverwrite: false,
+          });
+          if (appliedLocal > 0) {
+            invalidateMenuImageCache();
+            reloadRuntimeDatabaseFromBridge();
+            try {
+              keepAliveService.reloadFromDb();
+            } catch {}
+          }
+        }
+      }
       const ghConfigActive = !isExplicitWorker && isGitHubConfigSyncActive(botDb.getSettings(), process.env);
+      const earlySbSessionsPromise = isSupabaseVaultConfigured()
+        ? supabaseVault.pullNodeSessions(earlyNodeScope).catch(() => null)
+        : Promise.resolve(null);
       const [ghConfigRes, pulledSbServers, sbBotStateRes] = await Promise.all([
         ghConfigActive
-          ? pullBotConfigFromGitHub(botDb.getSettings(), process.env, 4500).catch(() => null)
+          ? pullBotConfigFromGitHub(botDb.getSettings(), process.env, 2500).catch(() => null)
           : Promise.resolve(null),
         isSupabaseVaultConfigured()
           ? supabaseVault.pullClusterServers().catch(() => null)
@@ -2726,7 +2749,7 @@ class WhatsAppService {
       const sbMetadataReachable = Boolean(pulledSbServers?.ok || sbBotStateRes?.ok);
       const sbSessionsStartupPromise =
         isSupabaseVaultConfigured() && sbMetadataReachable
-          ? supabaseVault.pullNodeSessions(earlyNodeScope).catch(() => null)
+          ? earlySbSessionsPromise
           : Promise.resolve(null);
 
       // Fast-path restore for bot_settings, commands_snapshot, auto_joins & cluster_worker_urls (~150ms)
@@ -2885,7 +2908,7 @@ class WhatsAppService {
         }
       } catch {}
       this.markFastStateBootstrapReady();
-      void this.hydrateCommandsFromGitHubInBackground();
+      this.githubCommandsHydratePromise = this.hydrateCommandsFromGitHubInBackground();
 
       let initialSbNodeSessionsRes = await sbSessionsStartupPromise;
       if (
@@ -3816,9 +3839,12 @@ class WhatsAppService {
           'info'
         );
         const hw = clusterBalancer.getHardwareProfile();
-        const maxConcurrency = hw.isLowRam512MbTier ? 2 : 5;
-        const staggerMs = hw.isLowRam512MbTier ? 200 : 100;
+        const maxConcurrency = hw.isLowRam512MbTier ? 3 : 6;
+        const staggerMs = hw.isLowRam512MbTier ? 80 : 40;
         let nextIndex = 0;
+
+        // Pre-warm shared WA Web version once before spawning workers so all sockets connect faster
+        void this.getLatestWaVersion().catch(() => {});
 
         for (const [secPhone] of secondaryQueue) {
           this.markSessionRestoredForBootGrace(secPhone);
@@ -3844,7 +3870,7 @@ class WhatsAppService {
               });
               if (lvl === 'critical') {
                 this.checkAndRelieveMemoryPressure();
-                await new Promise((r) => setTimeout(r, 4000));
+                await new Promise((r) => setTimeout(r, 1500));
               }
             }
 
@@ -5967,7 +5993,8 @@ class WhatsAppService {
   }
 
   public isFastStateBootstrapSettled(): boolean {
-    return this.fastStateBootstrapSettled || this.cloudVaultBootstrapSettled || !isSupabaseVaultConfigured();
+    const ghConfigured = isGitHubConfigSyncActive(botDb.getSettings(), process.env);
+    return this.fastStateBootstrapSettled || this.cloudVaultBootstrapSettled || (!isSupabaseVaultConfigured() && !ghConfigured);
   }
 
   public async waitForFastStateBootstrap(timeoutMs = 3500): Promise<void> {
@@ -5979,6 +6006,22 @@ class WhatsAppService {
       await Promise.race([
         this.fastStateBootstrapPromise,
         this.cloudVaultBootstrapPromise,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, Math.max(200, timeoutMs));
+          if (t.unref) t.unref();
+        }),
+      ]);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  public async waitForGitHubCommandsHydration(timeoutMs = 2500): Promise<void> {
+    if (this.githubCommandsHydrateSettled) return;
+    if (!this.githubCommandsHydratePromise) return;
+    try {
+      await Promise.race([
+        this.githubCommandsHydratePromise,
         new Promise<void>((resolve) => {
           const t = setTimeout(resolve, Math.max(200, timeoutMs));
           if (t.unref) t.unref();
@@ -6624,91 +6667,107 @@ class WhatsAppService {
    * without blocking behind session uploads or aborting on bootstrap settlement.
    */
   public async hydrateCommandsFromGitHubInBackground(): Promise<number> {
-    if (this.isShuttingDown) return 0;
-    const settings = botDb.getSettings();
-    if (!isGitHubCommandsSyncActive(settings, process.env)) return 0;
-    try {
-      const res = await hydrateCommandsFromGitHubRepo({
-        settings,
-        env: process.env,
-        timeoutMs: 12_000,
-      });
-      if (!res.ok) return 0;
-      const deletedSet = new Set(
-        (botDb.getCommandPersistenceSnapshot().deletedCustomCommands || []).map((d) =>
-          String(d?.name || '').trim().toLowerCase()
-        )
-      );
-      let syncedLocal = 0;
-
-      const registerCommandModule = (relPath: string, content: string, reloadFile: boolean) => {
-        if (!content || !content.trim()) return;
-        if (reloadFile) {
-          reloadFolderCommandFile(relPath);
-        }
-        const meta = parseCommandHeaderMetadata(content, relPath);
-        if (deletedSet.has(meta.name.toLowerCase())) return;
-        const existing = botDb.getCommandByName(meta.name);
-        if (existing) {
-          if (reloadFile && (existing.source_code !== content || existing.is_js !== 1)) {
-            botDb.updateCommand(existing.id, {
-              description: meta.description || existing.description,
-              category: meta.category || existing.category,
-              aliases: meta.aliases || existing.aliases,
-              source_code: content,
-              file_name: meta.fileName,
-              is_js: true,
-              last_loaded_at: Date.now(),
-              last_error: null,
-            });
-            syncedLocal++;
-          }
-        } else {
-          try {
-            botDb.createCommand({
-              name: meta.name,
-              description: meta.description,
-              category: meta.category,
-              response: `Command .${meta.name} executed.`,
-              aliases: meta.aliases,
-              enabled: true,
-              source_code: content,
-              file_name: meta.fileName,
-              is_js: true,
-              last_loaded_at: Date.now(),
-              last_error: null,
-            });
-            syncedLocal++;
-          } catch {}
-        }
-      };
-
-      for (const file of res.hydratedFiles) {
-        registerCommandModule(file.relPath, file.content, true);
-      }
-
-      // Also ensure SHA-matched commands already on disk are registered in SQLite if the DB restarted empty
-      const rootDir = process.cwd();
-      const commandsBase = path.resolve(rootDir, 'commands');
-      for (const relPath of res.localMatchedPaths || []) {
-        try {
-          const absPath = path.resolve(rootDir, relPath);
-          if (!absPath.startsWith(commandsBase + path.sep) || !fs.existsSync(absPath)) continue;
-          const diskContent = fs.readFileSync(absPath, 'utf8');
-          registerCommandModule(relPath, diskContent, false);
-        } catch {}
-      }
-
-      if (res.hydratedCount > 0 || syncedLocal > 0) {
-        console.log(
-          `[GitHubCommands] Hydrated ${res.hydratedCount} downloaded / ${syncedLocal} registered command file(s) from ${res.repo} (${res.branch})`
-        );
-      }
-      return syncedLocal;
-    } catch (err: any) {
-      console.warn(`[GitHubCommands] Startup hydrate skipped: ${err?.message || err}`);
+    if (this.isShuttingDown) {
+      this.githubCommandsHydrateSettled = true;
       return 0;
     }
+    if (this.githubCommandsHydratePromise && !this.githubCommandsHydrateSettled) {
+      return await this.githubCommandsHydratePromise;
+    }
+    const settings = botDb.getSettings();
+    if (!isGitHubCommandsSyncActive(settings, process.env)) {
+      this.githubCommandsHydrateSettled = true;
+      return 0;
+    }
+    const task = (async (): Promise<number> => {
+      try {
+        const res = await hydrateCommandsFromGitHubRepo({
+          settings,
+          env: process.env,
+          timeoutMs: 12_000,
+          maxDownloads: 250,
+        });
+        if (!res.ok) return 0;
+        const deletedSet = new Set(
+          (botDb.getCommandPersistenceSnapshot().deletedCustomCommands || []).map((d) =>
+            String(d?.name || '').trim().toLowerCase()
+          )
+        );
+        let syncedLocal = 0;
+
+        const registerCommandModule = (relPath: string, content: string, reloadFile: boolean) => {
+          if (!content || !content.trim()) return;
+          if (reloadFile) {
+            reloadFolderCommandFile(relPath);
+          }
+          const meta = parseCommandHeaderMetadata(content, relPath);
+          if (deletedSet.has(meta.name.toLowerCase())) return;
+          const existing = botDb.getCommandByName(meta.name);
+          if (existing) {
+            if (reloadFile && (existing.source_code !== content || existing.is_js !== 1)) {
+              botDb.updateCommand(existing.id, {
+                description: meta.description || existing.description,
+                category: meta.category || existing.category,
+                aliases: meta.aliases || existing.aliases,
+                source_code: content,
+                file_name: meta.fileName,
+                is_js: true,
+                last_loaded_at: Date.now(),
+                last_error: null,
+              });
+              syncedLocal++;
+            }
+          } else {
+            try {
+              botDb.createCommand({
+                name: meta.name,
+                description: meta.description,
+                category: meta.category,
+                response: `Command .${meta.name} executed.`,
+                aliases: meta.aliases,
+                enabled: true,
+                source_code: content,
+                file_name: meta.fileName,
+                is_js: true,
+                last_loaded_at: Date.now(),
+                last_error: null,
+              });
+              syncedLocal++;
+            } catch {}
+          }
+        };
+
+        for (const file of res.hydratedFiles) {
+          registerCommandModule(file.relPath, file.content, true);
+        }
+
+        // Also ensure SHA-matched commands already on disk are registered in SQLite if the DB restarted empty
+        const rootDir = process.cwd();
+        const commandsBase = path.resolve(rootDir, 'commands');
+        for (const relPath of res.localMatchedPaths || []) {
+          try {
+            const absPath = path.resolve(rootDir, relPath);
+            if (!absPath.startsWith(commandsBase + path.sep) || !fs.existsSync(absPath)) continue;
+            const diskContent = fs.readFileSync(absPath, 'utf8');
+            registerCommandModule(relPath, diskContent, false);
+          } catch {}
+        }
+
+        if (res.hydratedCount > 0 || syncedLocal > 0) {
+          console.log(
+            `[GitHubCommands] Hydrated ${res.hydratedCount} downloaded / ${syncedLocal} registered command file(s) from ${res.repo} (${res.branch})`
+          );
+        }
+        return syncedLocal;
+      } catch (err: any) {
+        console.warn(`[GitHubCommands] Startup hydrate skipped: ${err?.message || err}`);
+        return 0;
+      } finally {
+        this.githubCommandsHydrateSettled = true;
+      }
+    })();
+    this.githubCommandsHydratePromise = task;
+    return await task;
   }
 
   public async syncCommandsToSupabaseNow(
@@ -10266,71 +10325,85 @@ class WhatsAppService {
     if (!forceRefresh && this.cachedWaVersion && Date.now() - this.cachedWaVersion.fetchedAt < TWO_HOURS) {
       return this.cachedWaVersion.version;
     }
-
-    const candidates: Array<unknown> = [];
-
-    // 1. Primary source: fetch live directly from web.whatsapp.com (avoids stale GitHub Baileys JSON 405 rejections)
-    try {
-      const liveWaWeb = await Promise.race([
-        fetchLatestWaWebVersion({}),
-        new Promise<{ version: [number, number, number]; isLatest: boolean }>((_, reject) =>
-          setTimeout(() => reject(new Error('wa web version fetch timeout')), 4000)
-        ),
-      ]);
-      if (liveWaWeb?.version) {
-        candidates.push(liveWaWeb.version);
-        // Fast-path: live WA Web succeeded — return immediately without waiting on GitHub!
-        if (liveWaWeb.isLatest !== false) {
-          const fastChosen = pickHighestWaVersion(candidates, DEFAULT_FALLBACK_WA_VERSION);
-          this.cachedWaVersion = { version: fastChosen, fetchedAt: Date.now() };
-          return fastChosen;
-        }
-      }
-    } catch {
-      // Continue to secondary live sources
+    if (!forceRefresh && this.inFlightWaVersionPromise) {
+      return await this.inFlightWaVersionPromise;
     }
 
-    // 2. Direct sw.js revision scrape fallback if Baileys helper missed
-    if (candidates.length === 0) {
+    const fetchTask = (async (): Promise<[number, number, number]> => {
+      const candidates: Array<unknown> = [];
+
+      // 1. Primary source: fetch live directly from web.whatsapp.com (avoids stale GitHub Baileys JSON 405 rejections)
       try {
-        const swResp = await axios.get<string>('https://web.whatsapp.com/sw.js', {
-          timeout: 3500,
-          responseType: 'text',
-          headers: {
-            'User-Agent':
-              'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
-          },
-        });
-        const parsed = parseWaClientRevisionFromText(String(swResp.data || ''));
-        if (parsed) {
-          candidates.push(parsed);
-          const fastChosen = pickHighestWaVersion(candidates, DEFAULT_FALLBACK_WA_VERSION);
-          this.cachedWaVersion = { version: fastChosen, fetchedAt: Date.now() };
-          return fastChosen;
+        const liveWaWeb = await Promise.race([
+          fetchLatestWaWebVersion({}),
+          new Promise<{ version: [number, number, number]; isLatest: boolean }>((_, reject) =>
+            setTimeout(() => reject(new Error('wa web version fetch timeout')), 4000)
+          ),
+        ]);
+        if (liveWaWeb?.version) {
+          candidates.push(liveWaWeb.version);
+          // Fast-path: live WA Web succeeded — return immediately without waiting on GitHub!
+          if (liveWaWeb.isLatest !== false) {
+            const fastChosen = pickHighestWaVersion(candidates, DEFAULT_FALLBACK_WA_VERSION);
+            this.cachedWaVersion = { version: fastChosen, fetchedAt: Date.now() };
+            return fastChosen;
+          }
         }
       } catch {
-        // Continue to tertiary source
+        // Continue to secondary live sources
       }
-    }
 
-    // 3. Tertiary fallback: Baileys GitHub manifest (only queried if live web.whatsapp.com failed)
+      // 2. Direct sw.js revision scrape fallback if Baileys helper missed
+      if (candidates.length === 0) {
+        try {
+          const swResp = await axios.get<string>('https://web.whatsapp.com/sw.js', {
+            timeout: 3500,
+            responseType: 'text',
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
+            },
+          });
+          const parsed = parseWaClientRevisionFromText(String(swResp.data || ''));
+          if (parsed) {
+            candidates.push(parsed);
+            const fastChosen = pickHighestWaVersion(candidates, DEFAULT_FALLBACK_WA_VERSION);
+            this.cachedWaVersion = { version: fastChosen, fetchedAt: Date.now() };
+            return fastChosen;
+          }
+        } catch {
+          // Continue to tertiary source
+        }
+      }
+
+      // 3. Tertiary fallback: Baileys GitHub manifest (only queried if live web.whatsapp.com failed)
+      try {
+        const { version } = await Promise.race([
+          fetchLatestBaileysVersion(),
+          new Promise<{ version: [number, number, number] }>((_, reject) =>
+            setTimeout(() => reject(new Error('baileys version fetch timeout')), 2500)
+          ),
+        ]);
+        if (version) {
+          candidates.push(version);
+        }
+      } catch {
+        // Fall through to modern floor
+      }
+
+      const chosen = pickHighestWaVersion(candidates, DEFAULT_FALLBACK_WA_VERSION);
+      this.cachedWaVersion = { version: chosen, fetchedAt: Date.now() };
+      return chosen;
+    })();
+
+    this.inFlightWaVersionPromise = fetchTask;
     try {
-      const { version } = await Promise.race([
-        fetchLatestBaileysVersion(),
-        new Promise<{ version: [number, number, number] }>((_, reject) =>
-          setTimeout(() => reject(new Error('baileys version fetch timeout')), 2500)
-        ),
-      ]);
-      if (version) {
-        candidates.push(version);
+      return await fetchTask;
+    } finally {
+      if (this.inFlightWaVersionPromise === fetchTask) {
+        this.inFlightWaVersionPromise = null;
       }
-    } catch {
-      // Fall through to modern floor
     }
-
-    const chosen = pickHighestWaVersion(candidates, DEFAULT_FALLBACK_WA_VERSION);
-    this.cachedWaVersion = { version: chosen, fetchedAt: Date.now() };
-    return chosen;
   }
 
   private syncAlwaysOnlinePresence(sock: WASocket, sessionKey: string, enabled: boolean): void {

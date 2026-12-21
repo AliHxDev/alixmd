@@ -3522,6 +3522,7 @@ apiRouter.get('/admin/commands', requireAdminAuth, async (req: Request, res: Res
   if (!whatsappService.isFastStateBootstrapSettled()) {
     await whatsappService.waitForFastStateBootstrap(4000);
   }
+  await whatsappService.waitForGitHubCommandsHydration(2500);
   const cached = getAdminCommandsCachedPayload();
   res.setHeader('ETag', cached.etag);
   res.setHeader('Cache-Control', 'private, no-cache');
