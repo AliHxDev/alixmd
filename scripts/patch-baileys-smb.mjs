@@ -1292,3 +1292,72 @@ if (fs.existsSync(socketPath)) {
   }
 }
 
+// 18. Patch Baileys Socket/messages-recv.js so any failure during primary_hello crypto derivation
+//     (decipherLinkPublicKey / Curve.sharedKey / aesEncryptGCM / missing creds.me.id) also emits
+//     `__alix_pair_error` immediately instead of crashing silently and stalling for 28s.
+if (fs.existsSync(messagesRecvPath)) {
+  let recvHelloSrc = fs.readFileSync(messagesRecvPath, 'utf-8');
+  if (recvHelloSrc.includes('__ALIX_PRIMARY_HELLO_TRY__')) {
+    console.log('[patch-baileys-smb] Baileys primary_hello crypto error telemetry patch already applied.');
+  } else {
+    const oldHelloStart = `                    !authState?.creds?.pairingCode ||
+                    !authState?.creds?.pairingEphemeralKeyPair?.private
+                ) {
+                    logger.debug({ stage: __alixLinkStage }, 'ignoring non-primary_hello link_code_companion_reg notification');
+                    break;
+                }
+                const ref = toRequiredBuffer(__alixRefRaw);`;
+    const newHelloStart = `                    !authState?.creds?.pairingCode ||
+                    !authState?.creds?.pairingEphemeralKeyPair?.private ||
+                    !authState?.creds?.me?.id
+                ) {
+                    logger.debug({ stage: __alixLinkStage }, 'ignoring non-primary_hello link_code_companion_reg notification');
+                    break;
+                }
+                // __ALIX_PRIMARY_HELLO_TRY__
+                try {
+                const ref = toRequiredBuffer(__alixRefRaw);`;
+
+    const oldHelloEnd = `                authState.creds.registered = true;
+                ev.emit('creds.update', authState.creds);
+                break;
+            case 'privacy_token':`;
+    const newHelloEnd = `                authState.creds.registered = true;
+                ev.emit('creds.update', authState.creds);
+                }
+                catch (__alixHelloErr) {
+                    try {
+                        if (!__alixHelloErr?.__alixPairErrorEmitted) {
+                            __alixHelloErr && (__alixHelloErr.__alixPairErrorEmitted = true);
+                            sock?.ws?.emit?.('__alix_pair_error', {
+                                stage: 'companion_finish',
+                                code: __alixHelloErr?.output?.statusCode ?? __alixHelloErr?.data?.attrs?.code ?? null,
+                                message: __alixHelloErr?.message || String(__alixHelloErr)
+                            });
+                        }
+                    } catch {}
+                    throw __alixHelloErr;
+                }
+                break;
+            case 'privacy_token':`;
+
+    if (recvHelloSrc.includes(oldHelloStart) && recvHelloSrc.includes(oldHelloEnd)) {
+      recvHelloSrc = recvHelloSrc
+        .replace(oldHelloStart, newHelloStart)
+        .replace(oldHelloEnd, newHelloEnd);
+      const oldInnerEmit = `                    try {
+                        sock?.ws?.emit?.('__alix_pair_error', {`;
+      const newInnerEmit = `                    try {
+                        __alixFinishErr && (__alixFinishErr.__alixPairErrorEmitted = true);
+                        sock?.ws?.emit?.('__alix_pair_error', {`;
+      if (recvHelloSrc.includes(oldInnerEmit)) {
+        recvHelloSrc = recvHelloSrc.replace(oldInnerEmit, newInnerEmit);
+      }
+      fs.writeFileSync(messagesRecvPath, recvHelloSrc, 'utf-8');
+      console.log('[patch-baileys-smb] Applied Baileys primary_hello crypto error telemetry & creds.me.id guard.');
+    } else {
+      console.warn('[patch-baileys-smb] Expected messages-recv.js primary_hello block not found; skipping.');
+    }
+  }
+}
+

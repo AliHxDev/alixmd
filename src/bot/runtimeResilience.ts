@@ -2587,6 +2587,63 @@ export function shouldBypassAndroidOnPairingRetry(params: {
   return params.requestedMode;
 }
 
+export const PAIR_RETRY_FALLBACK_TTL_MS = 30 * 60 * 1000;
+
+/**
+ * Determines whether a pairing-code IQ rejection (e.g. HTTP 406 not-acceptable) on
+ * Android or SMBAndroid identity should immediately retry once with canonical Chrome Web
+ * (`'chrome'`) on a fresh socket instead of failing the user's request outright.
+ */
+export function shouldFallbackToChromeOnPairingIqError(params: {
+  iqCode?: number;
+  companionMode: PairingCompanionIdentity;
+  allowChromeFallback: boolean;
+}): boolean {
+  if (!params.allowChromeFallback) return false;
+  if (params.companionMode === 'chrome') return false;
+  return params.iqCode === 406;
+}
+
+/**
+ * Classifies an unexpected WebSocket close on a temporary/primary pairing socket so
+ * phones that hit "Couldn't link device" without emitting a `companion_finish` error
+ * still record the Android/SMB failure (auto-switching the next retry to Chrome Web)
+ * and surface an immediate diagnostic error instead of hanging on "Loading...".
+ */
+export function shouldRecordPairingFailureOnClose(params: {
+  statusCode?: number;
+  primaryHelloSeen: boolean;
+  pairAccepted: boolean;
+  hasEarlyError: boolean;
+}): {
+  recordFailure: boolean;
+  recordDiagnostic: boolean;
+  reason: 'post_hello_close' | 'early_rejection_close' | 'ignore';
+} {
+  if (params.pairAccepted) {
+    return { recordFailure: false, recordDiagnostic: false, reason: 'ignore' };
+  }
+  const code = Number(params.statusCode || 0);
+  if (code === 515) {
+    return { recordFailure: false, recordDiagnostic: false, reason: 'ignore' };
+  }
+  if (params.primaryHelloSeen) {
+    return {
+      recordFailure: true,
+      recordDiagnostic: !params.hasEarlyError,
+      reason: 'post_hello_close',
+    };
+  }
+  if (code === 401 || code === 403 || code === 406 || code === 516) {
+    return {
+      recordFailure: true,
+      recordDiagnostic: !params.hasEarlyError,
+      reason: 'early_rejection_close',
+    };
+  }
+  return { recordFailure: false, recordDiagnostic: false, reason: 'ignore' };
+}
+
 export function evaluateInitialAppStateSyncAction(params: {
   isOpen: boolean;
   hasMyAppStateKeyId: boolean;

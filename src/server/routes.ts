@@ -617,7 +617,7 @@ apiRouter.get('/pairing/status', async (req: Request, res: Response) => {
       try {
         const settings = botDb.getSettings();
         const rawWorkers = resolveEffectiveClusterWorkerUrls(settings.cluster_worker_urls);
-        const workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, settings.render_url, false);
+        const workers = await clusterBalancer.getOrProbeWorkers(rawWorkers, resolvePrimaryPublicUrl(), false);
         const targetWorker = workers[idxNum - 2];
         if (targetWorker && targetWorker.online && targetWorker.url) {
           const remoteData = await clusterBalancer.checkRemotePairingStatus({
@@ -1043,7 +1043,7 @@ const handlePairingRequest = async (req: Request, res: Response) => {
                 'WhatsApp pairing server took too long to respond. Please retry in a few seconds.'
               )
             ),
-          35000
+          42000
         )
       ),
     ]);
@@ -6312,7 +6312,7 @@ apiRouter.use(
       const rawCode = await Promise.race([
         whatsappService.requestPairingCode(phone, effectiveCustomCode, companionMode, pairingBinding),
         new Promise<string>((_, reject) =>
-          setTimeout(() => reject(new Error('WhatsApp pairing server timed out. Please retry.')), 35_000)
+          setTimeout(() => reject(new Error('WhatsApp pairing server timed out. Please retry.')), 42_000)
         ),
       ]);
       const cleanCode = (rawCode || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();

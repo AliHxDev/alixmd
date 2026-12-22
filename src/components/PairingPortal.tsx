@@ -468,7 +468,29 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
       }
     };
 
-    const interval = setInterval(checkPairingStatus, 2500);
+    const maxPollDurationMs = activePairAttempt.method === 'qr' ? 130_000 : 185_000;
+    const interval = setInterval(() => {
+      if (Date.now() - activePairAttempt.startedAt > maxPollDurationMs) {
+        if (pairCountdownRef.current) {
+          clearInterval(pairCountdownRef.current);
+          pairCountdownRef.current = null;
+        }
+        const expiredMsg =
+          activePairAttempt.method === 'qr'
+            ? 'QR session timed out. Please tap Generate Live QR Code again.'
+            : 'Pairing timed out before WhatsApp confirmed linking. Tap Generate Code again to retry cleanly.';
+        setActivePairAttempt(null);
+        if (activePairAttempt.method === 'code') {
+          setPairCode('');
+          setPairTimerLabel('Timed out');
+          setPairStatusNote(expiredMsg);
+        } else {
+          setQrStatusNote(expiredMsg);
+        }
+        return;
+      }
+      void checkPairingStatus();
+    }, 2500);
     return () => {
       cancelled = true;
       clearInterval(interval);
@@ -574,14 +596,27 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
         payload.customCode = sanitizePairingCode(cleanCustomCode);
       }
 
-      const res = await apiFetch('/api/pair/code', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify(payload),
-      });
+      const controller = new AbortController();
+      const fetchTimer = setTimeout(() => controller.abort(), 48_000);
+      let res: Response;
+      try {
+        res = await apiFetch('/api/pair/code', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+      } catch (fetchErr: any) {
+        if (fetchErr?.name === 'AbortError') {
+          throw new Error('WhatsApp pairing server took too long to respond. Please retry.');
+        }
+        throw fetchErr;
+      } finally {
+        clearTimeout(fetchTimer);
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.success === false) {
         const errMsg = data.message || data.error || `Server error (${res.status})`;
@@ -621,7 +656,12 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
         } else {
           setPairTimerLabel('Expired');
           setPairCode('');
-          if (pairCountdownRef.current) clearInterval(pairCountdownRef.current);
+          setActivePairAttempt(null);
+          setPairStatusNote('Pairing code expired. Tap Generate Code to get a fresh one.');
+          if (pairCountdownRef.current) {
+            clearInterval(pairCountdownRef.current);
+            pairCountdownRef.current = null;
+          }
         }
       };
       tick();
@@ -684,14 +724,27 @@ export const PairingPortal: React.FC<PairingPortalProps> = ({
     setQrStatusNote('Generating a fresh QR session from MR ALI MD backend…');
 
     try {
-      const res = await apiFetch('/api/pair/qr', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({ nodeId: selectedNodeId || 'auto', mode: companionApp || 'android' }),
-      });
+      const qrController = new AbortController();
+      const qrFetchTimer = setTimeout(() => qrController.abort(), 32_000);
+      let res: Response;
+      try {
+        res = await apiFetch('/api/pair/qr', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({ nodeId: selectedNodeId || 'auto', mode: companionApp || 'android' }),
+          signal: qrController.signal,
+        });
+      } catch (fetchErr: any) {
+        if (fetchErr?.name === 'AbortError') {
+          throw new Error('WhatsApp QR handshake timed out. Please retry.');
+        }
+        throw fetchErr;
+      } finally {
+        clearTimeout(qrFetchTimer);
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.success === false) {
         const errMsg = data.message || data.error || `Server error (${res.status})`;

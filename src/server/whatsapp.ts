@@ -332,6 +332,9 @@ import {
   shouldRetryPairingAsFreshLogin,
   shouldRecoverPostPair401OnTempSocket,
   shouldBypassAndroidOnPairingRetry,
+  PAIR_RETRY_FALLBACK_TTL_MS,
+  shouldFallbackToChromeOnPairingIqError,
+  shouldRecordPairingFailureOnClose,
   evaluateInitialAppStateSyncAction,
   resolveInitialAppStateSyncCollections,
   shouldReuseActivePairingSession,
@@ -1149,7 +1152,7 @@ export async function requestVerifiedPairingCode(
       await Promise.race([
         queryFn(iqNode),
         new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('WhatsApp pairing IQ timed out. Please retry.')), 10000)
+          setTimeout(() => reject(new Error('WhatsApp pairing IQ timed out. Please retry.')), 12000)
         ),
       ]);
     } catch (iqErr: any) {
@@ -4567,6 +4570,36 @@ class WhatsAppService {
     if (immediateDecision.shouldAutoClear) {
       this.purgePrimarySession(immediateDecision.reason);
       return;
+    }
+
+    if (!hasPairedSession && !this.welcomeMessageSent && !this.isShuttingDown && !this.isResetting) {
+      const pPhone = String(this.phoneNumber || '').replace(/\D/g, '');
+      const existingDiag = pPhone ? this.getPairingDiagnostic(pPhone) : null;
+      const hasEarlyErr = Boolean(
+        existingDiag &&
+          (existingDiag.stage === 'companion_finish_error' ||
+            existingDiag.stage === 'stream_error' ||
+            existingDiag.stage === 'failure')
+      );
+      const closeDecision = shouldRecordPairingFailureOnClose({
+        statusCode,
+        primaryHelloSeen: this.primaryPairHelloSeen,
+        pairAccepted: this.welcomeMessageSent,
+        hasEarlyError: hasEarlyErr,
+      });
+      if (closeDecision.recordFailure && pPhone) {
+        const curMode = readCompanionMode(this.sessionDir);
+        this.recordAndroidPairFailure(pPhone, curMode);
+        if (closeDecision.recordDiagnostic) {
+          const msg =
+            closeDecision.reason === 'post_hello_close'
+              ? 'WhatsApp closed the link after you entered the code. Tap Generate Code again — compatibility mode will be used automatically.'
+              : `WhatsApp rejected pairing (code ${statusCode || 'closed'}). Tap Generate Code again — compatibility mode will be used automatically.`;
+          this.recordPairingDiagnostic(pPhone, 'failure', curMode, statusCode ?? 'closed', msg);
+        }
+        this.pairingCode = null;
+        this.setConnectionState('idle');
+      }
     }
 
     if (
@@ -18362,13 +18395,14 @@ class WhatsAppService {
           if (!isDone) {
             isDone = true;
             tempSock.ev.off('connection.update', onUpdate);
-            if ((tempSock as any).ws?.isOpen) {
+            if ((tempSock as any).ws?.isOpen && !allowVersionRetry) {
               resolve();
             } else {
+              handshakeCloseCode = 408;
               reject(new Error('WhatsApp server handshake timed out. Please retry in a few seconds.'));
             }
           }
-        }, 10000);
+        }, 15000);
 
         const onUpdate = (u: Partial<ConnectionState> & { qr?: string }) => {
           if (u.qr || u.connection === 'open') {
@@ -18508,19 +18542,42 @@ class WhatsAppService {
             if (ephPairHelloWatchdogRef.unref) ephPairHelloWatchdogRef.unref();
           }
         });
+        const markEphemeralErrorAndCleanup = (
+          stage: 'companion_finish_error' | 'stream_error' | 'failure',
+          codeVal: string | number,
+          diagMsg: string,
+          logMsg: string,
+          logLevel: 'warn' | 'error'
+        ) => {
+          prePairEntry.earlyError = { stage, code: codeVal, message: diagMsg };
+          prePairEntry.primaryHelloSeen = true;
+          const activeEntry = this.activePairSessions.get(cleanPhone);
+          if (activeEntry && activeEntry.sock === tempSock) {
+            activeEntry.primaryHelloSeen = true;
+          }
+          if (ephPairHelloWatchdogRef) {
+            clearTimeout(ephPairHelloWatchdogRef);
+            ephPairHelloWatchdogRef = null;
+          }
+          this.recordAndroidPairFailure(cleanPhone, handshakeMode);
+          this.recordPairingDiagnostic(cleanPhone, stage, handshakeMode, codeVal, diagMsg);
+          this.addLog(logMsg, logLevel);
+          if (!pairAccepted && !isNewLoginReceived && !finalizeTriggered) {
+            const cleanupTimer = setTimeout(() => {
+              if (!pairAccepted && !isNewLoginReceived && this.activePairSessions.get(cleanPhone)?.sock === tempSock) {
+                this.cleanupEphemeralPairForPhone(cleanPhone, true);
+              }
+            }, 150);
+            if (cleanupTimer.unref) cleanupTimer.unref();
+          }
+        };
         (tempSock as any).ws?.on?.('__alix_pair_error', (info: any) => {
           const codeVal = info?.code ?? 'unknown';
           const msgVal = info?.message || 'rejected';
-          prePairEntry.earlyError = { stage: 'companion_finish_error', code: codeVal, message: msgVal };
-          this.recordAndroidPairFailure(cleanPhone, handshakeMode);
-          this.recordPairingDiagnostic(
-            cleanPhone,
+          markEphemeralErrorAndCleanup(
             'companion_finish_error',
-            handshakeMode,
             codeVal,
-            `WhatsApp rejected pairing confirmation (code ${codeVal}): ${msgVal}`
-          );
-          this.addLog(
+            `WhatsApp rejected pairing confirmation (code ${codeVal}). Tap Generate Code again — compatibility mode will be used automatically.`,
             `Pairing confirmation error for +${cleanPhone} (${info?.stage || 'companion_finish'}, code ${codeVal}): ${msgVal}`,
             'error'
           );
@@ -18528,16 +18585,10 @@ class WhatsAppService {
         (tempSock as any).ws?.on?.('CB:stream:error', (node: any) => {
           const errCode = String(node?.attrs?.code || '');
           if (errCode && errCode !== '515') {
-            prePairEntry.earlyError = { stage: 'stream_error', code: errCode, message: `WhatsApp stream error (${errCode})` };
-            this.recordAndroidPairFailure(cleanPhone, handshakeMode);
-            this.recordPairingDiagnostic(
-              cleanPhone,
+            markEphemeralErrorAndCleanup(
               'stream_error',
-              handshakeMode,
               errCode,
-              `WhatsApp closed the pairing link (stream error ${errCode}). Please retry or scan QR.`
-            );
-            this.addLog(
+              `WhatsApp closed the pairing link (code ${errCode}). Tap Generate Code again — compatibility mode will be used automatically.`,
               `WhatsApp pairing stream:error for +${cleanPhone} (${describeCompanionMode(handshakeMode)}, code ${errCode})`,
               'warn'
             );
@@ -18546,16 +18597,10 @@ class WhatsAppService {
         (tempSock as any).ws?.on?.('CB:failure', (node: any) => {
           const reason = String(node?.attrs?.reason || 'unknown');
           const location = String(node?.attrs?.location || '');
-          prePairEntry.earlyError = { stage: 'failure', code: reason, message: `WhatsApp refused linking (reason ${reason})` };
-          this.recordAndroidPairFailure(cleanPhone, handshakeMode);
-          this.recordPairingDiagnostic(
-            cleanPhone,
+          markEphemeralErrorAndCleanup(
             'failure',
-            handshakeMode,
             reason,
-            `WhatsApp refused linking (reason ${reason}${location ? `, ${location}` : ''}).`
-          );
-          this.addLog(
+            `WhatsApp refused linking (reason ${reason}${location ? `, ${location}` : ''}). Tap Generate Code again — compatibility mode will be used automatically.`,
             `WhatsApp pairing failure for +${cleanPhone} (${describeCompanionMode(handshakeMode)}, reason ${reason}${location ? `, loc ${location}` : ''})`,
             'warn'
           );
@@ -18605,6 +18650,28 @@ class WhatsAppService {
             pairingBinding
           );
         }
+      }
+
+      if (
+        shouldFallbackToChromeOnPairingIqError({
+          iqCode: decision.iqCode,
+          companionMode: handshakeMode,
+          allowChromeFallback: allowVersionRetry,
+        })
+      ) {
+        this.recordAndroidPairFailure(cleanPhone, handshakeMode);
+        this.addLog(
+          `WhatsApp returned ${decision.iqCode} on ${describeCompanionMode(handshakeMode)} for +${cleanPhone}. Auto-retrying with Chrome Web compatibility mode...`,
+          'warn'
+        );
+        return await this.createEphemeralPairingCodeSession(
+          cleanPhone,
+          targetCode,
+          'chrome',
+          false,
+          attemptedPhones,
+          pairingBinding
+        );
       }
 
       if (decision.retryTransient && allowVersionRetry) {
@@ -18856,6 +18923,10 @@ class WhatsAppService {
             method: 'code',
             pairedAt: Date.now(),
           };
+          this.recordPairingDiagnostic(cleanPhone, 'paired', alignedMode, null, 'WhatsApp verified — connected!');
+          if (linkedPhone !== cleanPhone) {
+            this.recordPairingDiagnostic(linkedPhone, 'paired', alignedMode, null, 'WhatsApp verified — connected!');
+          }
           this.addLog(`New WhatsApp device (+${linkedPhone}) linked via pairing code!`, 'success');
           this.warmUpSocketForInstantMenu(tempSock, linkedPhone);
           await this.runPostConnectForSocket(tempSock, `${linkedPhone}@s.whatsapp.net`, linkedPhone);
@@ -18958,6 +19029,22 @@ class WhatsAppService {
             }, 3000);
           }
         } else if (!pairAccepted && this.activePairSessions.get(cleanPhone)?.sock === tempSock) {
+          const closeDecision = shouldRecordPairingFailureOnClose({
+            statusCode,
+            primaryHelloSeen: Boolean(prePairEntry.primaryHelloSeen || pairSessionEntry.primaryHelloSeen),
+            pairAccepted,
+            hasEarlyError: Boolean(prePairEntry.earlyError),
+          });
+          if (closeDecision.recordFailure) {
+            this.recordAndroidPairFailure(cleanPhone, handshakeMode);
+            if (closeDecision.recordDiagnostic) {
+              const closeMsg =
+                closeDecision.reason === 'post_hello_close'
+                  ? 'WhatsApp closed the link after you entered the code. Tap Generate Code again — compatibility mode will be used automatically.'
+                  : `WhatsApp rejected pairing (code ${statusCode || 'closed'}). Tap Generate Code again — compatibility mode will be used automatically.`;
+              this.recordPairingDiagnostic(cleanPhone, 'failure', handshakeMode, statusCode ?? 'closed', closeMsg);
+            }
+          }
           this.addLog(
             `Ephemeral pairing socket closed before completion for +${cleanPhone} (status ${statusCode || 'unknown'}).`,
             'warn'
@@ -19904,7 +19991,7 @@ class WhatsAppService {
     const cleanPhone = normalizePhoneNumber(phone);
     const initialMode: CompanionMode = resolvePairingCompanionMode(requestedMode);
     const nowTs = Date.now();
-    const PAIR_FALLBACK_TTL_MS = 5 * 60 * 1000;
+    const PAIR_FALLBACK_TTL_MS = PAIR_RETRY_FALLBACK_TTL_MS;
     const lastAndroidFailAt = this.androidPairFailureByPhone.get(cleanPhone) ?? null;
     const lastSmbFailAt = this.smbPairFailureByPhone.get(cleanPhone) ?? null;
     const hasActiveAndroidFail =
@@ -20017,6 +20104,8 @@ class WhatsAppService {
     try {
       const attemptedPhones = new Set<string>([cleanPhone]);
       let activePhone = cleanPhone;
+      let activeHandshakeMode: CompanionMode = handshakeMode;
+      let allowChromeFallback = true;
       let allowTransientRetry = true;
       let code = '';
 
@@ -20045,7 +20134,7 @@ class WhatsAppService {
           } else {
             ensureTenantBindingFileForPhone(this.sessionDir, activePhone);
           }
-          sock = await this.initWhatsApp(activePhone, handshakeMode);
+          sock = await this.initWhatsApp(activePhone, activeHandshakeMode);
 
           let handshakeCloseCode: number | undefined;
           try {
@@ -20055,13 +20144,14 @@ class WhatsAppService {
                 if (!isDone) {
                   isDone = true;
                   sock.ev.off('connection.update', onUpdate);
-                  if ((sock as any).ws?.isOpen) {
+                  if ((sock as any).ws?.isOpen && attempt === 2) {
                     resolve();
                   } else {
+                    handshakeCloseCode = 408;
                     reject(new Error('WhatsApp server handshake timed out. Please retry in a few seconds.'));
                   }
                 }
-              }, 10000);
+              }, 15000);
 
               const onUpdate = (u: Partial<ConnectionState> & { qr?: string }) => {
                 if (u.qr || u.connection === 'open') {
@@ -20114,8 +20204,64 @@ class WhatsAppService {
         }
 
         // Single-shot verified pairing IQ per clean socket (attach stage/error listeners BEFORE sending!)
+        const recordPrimaryDiag = (
+          stage:
+            | 'code_ready'
+            | 'code_entered'
+            | 'companion_finish_error'
+            | 'stream_error'
+            | 'failure'
+            | 'timeout_after_code_entry'
+            | 'paired',
+          diagCode?: string | number | null,
+          diagMessage?: string
+        ) => {
+          this.recordPairingDiagnostic(cleanPhone, stage, activeHandshakeMode, diagCode, diagMessage);
+          if (activePhone !== cleanPhone) {
+            this.recordPairingDiagnostic(activePhone, stage, activeHandshakeMode, diagCode, diagMessage);
+          }
+        };
+        const recordPrimaryFailureBoth = () => {
+          this.recordAndroidPairFailure(cleanPhone, activeHandshakeMode);
+          if (activePhone !== cleanPhone) {
+            this.recordAndroidPairFailure(activePhone, activeHandshakeMode);
+          }
+        };
         const attachPrimaryWsListeners = () => {
           try {
+            const markPrimaryErrorAndCleanup = (
+              stage: 'companion_finish_error' | 'stream_error' | 'failure',
+              codeVal: string | number,
+              diagMsg: string,
+              logMsg: string,
+              logLevel: 'warn' | 'error'
+            ) => {
+              this.primaryPairHelloSeen = true;
+              if (this.primaryPairHelloWatchdog) {
+                clearTimeout(this.primaryPairHelloWatchdog);
+                this.primaryPairHelloWatchdog = null;
+              }
+              recordPrimaryFailureBoth();
+              recordPrimaryDiag(stage, codeVal, diagMsg);
+              this.addLog(logMsg, logLevel);
+              if (!this.welcomeMessageSent && !this.isCredsPaired((sock as any)?.authState?.creds)) {
+                this.pairingCode = null;
+                this.setConnectionState('idle');
+                const cleanupTimer = setTimeout(() => {
+                  if (this.sock === sock && !this.welcomeMessageSent) {
+                    try {
+                      sock?.ev?.removeAllListeners('connection.update');
+                      sock?.ev?.removeAllListeners('creds.update');
+                      sock?.end(undefined);
+                    } catch {}
+                    if (this.sock === sock) {
+                      this.sock = null;
+                    }
+                  }
+                }, 150);
+                if (cleanupTimer.unref) cleanupTimer.unref();
+              }
+            };
             (sock as any)?.ws?.on?.('CB:notification,type:link_code_companion_reg', (node: any) => {
               if (this.sock !== sock) return;
               const regChild = Array.isArray(node?.content)
@@ -20124,7 +20270,7 @@ class WhatsAppService {
               const stage = String(regChild?.attrs?.stage || '');
               if (stage && stage !== 'primary_hello') return;
               this.primaryPairHelloSeen = true;
-              this.recordPairingDiagnostic(activePhone, 'code_entered', handshakeMode, null, 'Code entered on phone — completing WhatsApp handshake…');
+              recordPrimaryDiag('code_entered', null, 'Code entered on phone — completing WhatsApp handshake…');
               this.addLog(`Phone entered pairing code for +${activePhone} — completing companion_finish handshake...`, 'info');
               if (!this.primaryPairHelloWatchdog && !this.welcomeMessageSent) {
                 this.primaryPairHelloWatchdog = setTimeout(() => {
@@ -20147,24 +20293,22 @@ class WhatsAppService {
                     );
                     this.schedulePrimaryReconnect(150, 'Finalizing primary WhatsApp login handshake...');
                   } else {
-                    this.recordAndroidPairFailure(activePhone, handshakeMode);
-                    const existingDiag = this.getPairingDiagnostic(activePhone);
+                    recordPrimaryFailureBoth();
+                    const existingDiag = this.getPairingDiagnostic(cleanPhone) || this.getPairingDiagnostic(activePhone);
                     const hasTerminalDiag =
                       existingDiag &&
                       (existingDiag.stage === 'companion_finish_error' ||
                         existingDiag.stage === 'stream_error' ||
                         existingDiag.stage === 'failure');
                     if (!hasTerminalDiag) {
-                      this.recordPairingDiagnostic(
-                        activePhone,
+                      recordPrimaryDiag(
                         'timeout_after_code_entry',
-                        handshakeMode,
                         '408',
-                        'WhatsApp did not finish linking within 28s after entering the code. Please try QR scan or generate a fresh code.'
+                        'WhatsApp did not finish linking within 28s after entering the code. Tap Generate Code again — compatibility mode will be used automatically.'
                       );
                     }
                     this.addLog(
-                      `Primary pairing confirmation stalled >28s after code entry for +${activePhone} (${describeCompanionMode(handshakeMode)}, no pair-success received). Cleaning up so next retry starts cleanly.`,
+                      `Primary pairing confirmation stalled >28s after code entry for +${activePhone} (${describeCompanionMode(activeHandshakeMode)}, no pair-success received). Cleaning up so next retry starts cleanly.`,
                       'warn'
                     );
                     this.pairingCode = null;
@@ -20186,15 +20330,10 @@ class WhatsAppService {
               if (this.sock !== sock) return;
               const codeVal = info?.code ?? 'unknown';
               const msgVal = info?.message || 'rejected';
-              this.recordAndroidPairFailure(activePhone, handshakeMode);
-              this.recordPairingDiagnostic(
-                activePhone,
+              markPrimaryErrorAndCleanup(
                 'companion_finish_error',
-                handshakeMode,
                 codeVal,
-                `WhatsApp rejected pairing confirmation (code ${codeVal}): ${msgVal}`
-              );
-              this.addLog(
+                `WhatsApp rejected pairing confirmation (code ${codeVal}). Tap Generate Code again — compatibility mode will be used automatically.`,
                 `Primary pairing confirmation error for +${activePhone} (${info?.stage || 'companion_finish'}, code ${codeVal}): ${msgVal}`,
                 'error'
               );
@@ -20202,16 +20341,11 @@ class WhatsAppService {
             (sock as any)?.ws?.on?.('CB:stream:error', (node: any) => {
               const errCode = String(node?.attrs?.code || '');
               if (this.sock === sock && errCode && errCode !== '515') {
-                this.recordAndroidPairFailure(activePhone, handshakeMode);
-                this.recordPairingDiagnostic(
-                  activePhone,
+                markPrimaryErrorAndCleanup(
                   'stream_error',
-                  handshakeMode,
                   errCode,
-                  `WhatsApp closed the pairing link (stream error ${errCode}). Please retry or scan QR.`
-                );
-                this.addLog(
-                  `Primary WhatsApp pairing stream:error for +${activePhone} (${describeCompanionMode(handshakeMode)}, code ${errCode})`,
+                  `WhatsApp closed the pairing link (code ${errCode}). Tap Generate Code again — compatibility mode will be used automatically.`,
+                  `Primary WhatsApp pairing stream:error for +${activePhone} (${describeCompanionMode(activeHandshakeMode)}, code ${errCode})`,
                   'warn'
                 );
               }
@@ -20220,16 +20354,11 @@ class WhatsAppService {
               if (this.sock !== sock) return;
               const reason = String(node?.attrs?.reason || 'unknown');
               const location = String(node?.attrs?.location || '');
-              this.recordAndroidPairFailure(activePhone, handshakeMode);
-              this.recordPairingDiagnostic(
-                activePhone,
+              markPrimaryErrorAndCleanup(
                 'failure',
-                handshakeMode,
                 reason,
-                `WhatsApp refused linking (reason ${reason}${location ? `, ${location}` : ''}).`
-              );
-              this.addLog(
-                `Primary WhatsApp pairing failure for +${activePhone} (${describeCompanionMode(handshakeMode)}, reason ${reason}${location ? `, loc ${location}` : ''})`,
+                `WhatsApp refused linking (reason ${reason}${location ? `, ${location}` : ''}). Tap Generate Code again — compatibility mode will be used automatically.`,
+                `Primary WhatsApp pairing failure for +${activePhone} (${describeCompanionMode(activeHandshakeMode)}, reason ${reason}${location ? `, loc ${location}` : ''})`,
                 'warn'
               );
             });
@@ -20245,7 +20374,7 @@ class WhatsAppService {
             sock,
             activePhone,
             targetCode,
-            companionMode,
+            activeHandshakeMode,
             attachPrimaryWsListeners
           );
           break;
@@ -20264,6 +20393,22 @@ class WhatsAppService {
               activePhone = nextCandidate;
               continue;
             }
+          }
+          if (
+            shouldFallbackToChromeOnPairingIqError({
+              iqCode: decision.iqCode,
+              companionMode: activeHandshakeMode,
+              allowChromeFallback,
+            })
+          ) {
+            allowChromeFallback = false;
+            recordPrimaryFailureBoth();
+            this.addLog(
+              `WhatsApp returned ${decision.iqCode} on ${describeCompanionMode(activeHandshakeMode)} for +${activePhone}. Auto-retrying with Chrome Web compatibility mode...`,
+              'warn'
+            );
+            activeHandshakeMode = 'chrome';
+            continue;
           }
           if (decision.retryTransient && allowTransientRetry) {
             allowTransientRetry = false;
@@ -20285,7 +20430,7 @@ class WhatsAppService {
       this.pairingCode = code;
       this.pairingCodeGeneratedAt = Date.now();
       this.connectionState = 'pairing';
-      this.recordPairingDiagnostic(cleanPhone, 'code_ready', handshakeMode, null, 'Pairing code ready — enter it on your phone.');
+      this.recordPairingDiagnostic(cleanPhone, 'code_ready', activeHandshakeMode, null, 'Pairing code ready — enter it on your phone.');
       this.addLog(
         `Pairing code generated: ${code}${targetCode ? ` (Custom Code: ${targetCode})` : ''}. Enter in WhatsApp Linked Devices now!`,
         'success'

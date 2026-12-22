@@ -46,6 +46,9 @@ import {
   shouldRetryPairingAsFreshLogin,
   shouldRecoverPostPair401OnTempSocket,
   shouldBypassAndroidOnPairingRetry,
+  PAIR_RETRY_FALLBACK_TTL_MS,
+  shouldFallbackToChromeOnPairingIqError,
+  shouldRecordPairingFailureOnClose,
   evaluateInitialAppStateSyncAction,
   resolveInitialAppStateSyncCollections,
   shouldReuseActivePairingSession,
@@ -2079,12 +2082,94 @@ test('shouldBypassAndroidOnPairingRetry switches retrying Simple WhatsApp phones
   );
 });
 
+test('shouldFallbackToChromeOnPairingIqError, shouldRecordPairingFailureOnClose, and Baileys primary_hello crypto telemetry patch prevent stuck linking loops', () => {
+  assert.equal(PAIR_RETRY_FALLBACK_TTL_MS, 30 * 60 * 1000);
 
+  // 406 on android / smb_android retries once with chrome
+  assert.equal(
+    shouldFallbackToChromeOnPairingIqError({ iqCode: 406, companionMode: 'android', allowChromeFallback: true }),
+    true
+  );
+  assert.equal(
+    shouldFallbackToChromeOnPairingIqError({ iqCode: 406, companionMode: 'smb_android', allowChromeFallback: true }),
+    true
+  );
+  assert.equal(
+    shouldFallbackToChromeOnPairingIqError({ iqCode: 406, companionMode: 'chrome', allowChromeFallback: true }),
+    false
+  );
+  assert.equal(
+    shouldFallbackToChromeOnPairingIqError({ iqCode: 406, companionMode: 'android', allowChromeFallback: false }),
+    false
+  );
+  assert.equal(
+    shouldFallbackToChromeOnPairingIqError({ iqCode: 429, companionMode: 'android', allowChromeFallback: true }),
+    false
+  );
 
+  // Post-hello silent socket close records failure + diagnostic so next retry switches to chrome
+  assert.deepEqual(
+    shouldRecordPairingFailureOnClose({
+      statusCode: 428,
+      primaryHelloSeen: true,
+      pairAccepted: false,
+      hasEarlyError: false,
+    }),
+    { recordFailure: true, recordDiagnostic: true, reason: 'post_hello_close' }
+  );
+  // Early rejection close (401/403/406/516) records failure + diagnostic
+  assert.deepEqual(
+    shouldRecordPairingFailureOnClose({
+      statusCode: 406,
+      primaryHelloSeen: false,
+      pairAccepted: false,
+      hasEarlyError: false,
+    }),
+    { recordFailure: true, recordDiagnostic: true, reason: 'early_rejection_close' }
+  );
+  // If early error was already emitted, still records failure without clobbering diagnostic
+  assert.deepEqual(
+    shouldRecordPairingFailureOnClose({
+      statusCode: 401,
+      primaryHelloSeen: true,
+      pairAccepted: false,
+      hasEarlyError: true,
+    }),
+    { recordFailure: true, recordDiagnostic: false, reason: 'post_hello_close' }
+  );
+  // 515 restartRequired or accepted pairing is never treated as failure
+  assert.deepEqual(
+    shouldRecordPairingFailureOnClose({
+      statusCode: 515,
+      primaryHelloSeen: true,
+      pairAccepted: false,
+      hasEarlyError: false,
+    }),
+    { recordFailure: false, recordDiagnostic: false, reason: 'ignore' }
+  );
+  assert.deepEqual(
+    shouldRecordPairingFailureOnClose({
+      statusCode: 428,
+      primaryHelloSeen: true,
+      pairAccepted: true,
+      hasEarlyError: false,
+    }),
+    { recordFailure: false, recordDiagnostic: false, reason: 'ignore' }
+  );
+  // Routine pre-hello close (e.g. idle timeout 408) is ignored
+  assert.deepEqual(
+    shouldRecordPairingFailureOnClose({
+      statusCode: 408,
+      primaryHelloSeen: false,
+      pairAccepted: false,
+      hasEarlyError: false,
+    }),
+    { recordFailure: false, recordDiagnostic: false, reason: 'ignore' }
+  );
 
-
-
-
-
-
-
+  // Patch 18 guard present in Baileys messages-recv.js
+  const recvPath = path.resolve(process.cwd(), 'node_modules', '@whiskeysockets', 'baileys', 'lib', 'Socket', 'messages-recv.js');
+  const recvSrc = fs.readFileSync(recvPath, 'utf-8');
+  assert.ok(recvSrc.includes('__ALIX_PRIMARY_HELLO_TRY__'));
+  assert.ok(recvSrc.includes('!authState?.creds?.me?.id'));
+});
