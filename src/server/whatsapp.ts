@@ -189,10 +189,9 @@ import {
 import {
   buildInteractiveRelayAdditionalNodes,
   buildTopLevelInteractiveMessageContent,
-  isRecipientSelfChat,
   resolveInteractiveUserJid,
   sanitizeInteractiveContextInfo,
-  shouldTriggerInteractiveFallback,
+  shouldSendPairFallbackOnOutcome,
 } from '../bot/interactivePayload.ts';
 import {
   buildDeleteChatPayloads,
@@ -19348,6 +19347,7 @@ class WhatsAppService {
       expiresAt: number;
     }
   >();
+  private inFlightPairCommands = new Set<string>();
 
   private async handleWhatsAppPairCommand(
     sock: WASocket,
@@ -19541,19 +19541,11 @@ class WhatsAppService {
         }
         if (sentPrompt?.key?.id) this.botSentMessageIds.add(sentPrompt.key.id);
 
-        if (
-          usedStep1Buttons &&
-          sentPrompt?.key?.id &&
-          !isRecipientSelfChat(
-            remoteJid,
-            sock.user as any,
-            String((sock as any).__sessionPhoneOverride || (sock?.user?.id ? '' : this.phoneNumber || ''))
-          )
-        ) {
+        if (usedStep1Buttons && sentPrompt?.key?.id) {
           const promptId = String(sentPrompt.key.id);
           void (async () => {
             const outcome = await this.waitForInteractiveDeliveryOutcome(promptId, 2200);
-            if (shouldTriggerInteractiveFallback({ ...outcome, isSelfChat: false })) {
+            if (shouldSendPairFallbackOnOutcome(outcome)) {
               const fb = await sock
                 .sendMessage(remoteJid, { text: step1.fallbackText }, quotedMsg ? { quoted: quotedMsg } : undefined)
                 .catch(() => sock.sendMessage(remoteJid, { text: step1.fallbackText }).catch(() => null));
@@ -19574,6 +19566,13 @@ class WhatsAppService {
     // Clear pending selection once mode is chosen
     this.pendingPairSelections.delete(senderKey);
     this.pendingPairSelections.delete(remoteJid);
+
+    // Prevent duplicate pairing runs when users rapidly double-tap a Simple/Business button
+    const inFlightPairKey = `${sessionId}:${remoteJid}:${parsed.phone}:${parsed.companionMode}`;
+    if (this.inFlightPairCommands.has(inFlightPairKey)) {
+      return;
+    }
+    this.inFlightPairCommands.add(inFlightPairKey);
 
     const selectedAppLabel =
       parsed.companionMode === 'smb_android' ? 'WhatsApp Business' : 'WhatsApp (Simple)';
@@ -19738,24 +19737,8 @@ class WhatsAppService {
         portalUrl,
       });
 
-      // Update the initial "Generating..." status in place so double-tick confirmation
-      // + portal link is guaranteed without adding an extra clutter message.
-      let updatedAckInPlace = false;
-      if (ackSent?.key) {
-        const editedAck = await sock
-          .sendMessage(remoteJid, {
-            text: step2.readySummaryText,
-            edit: ackSent.key,
-          })
-          .catch(() => null);
-        if (editedAck?.key?.id) {
-          this.botSentMessageIds.add(editedAck.key.id);
-          updatedAckInPlace = true;
-        }
-      }
-
       // Send clean direct native_flow Copy Code + Open Pairing Portal card (gifted-btns compatible)
-      let sentCard = await this.sendInteractiveMessage(sock, remoteJid, {
+      const sentCard = await this.sendInteractiveMessage(sock, remoteJid, {
         title: step2.title,
         bodyText: step2.bodyText,
         footer: step2.footer,
@@ -19764,52 +19747,70 @@ class WhatsAppService {
       });
 
       const usedButtonCard = Boolean(sentCard?.key?.id);
-      if (!usedButtonCard) {
-        try {
-          sentCard = await sock.sendMessage(
-            remoteJid,
-            { text: step2.fallbackText },
-            { quoted: quotedMsg }
-          );
-        } catch {
-          sentCard = await sock.sendMessage(remoteJid, { text: step2.fallbackText });
+      if (usedButtonCard) {
+        if (sentCard?.key?.id) this.botSentMessageIds.add(sentCard.key.id);
+
+        // Reuse the temporary "Generating..." bubble in place for effortless tap-to-copy
+        // instead of emitting duplicate summary or extra messages.
+        let editedAckToCode = false;
+        if (ackSent?.key) {
+          const editedAck = await sock
+            .sendMessage(remoteJid, {
+              text: rawCode,
+              edit: ackSent.key,
+            })
+            .catch(() => null);
+          if (editedAck?.key?.id) {
+            this.botSentMessageIds.add(editedAck.key.id);
+            editedAckToCode = true;
+          }
         }
-      }
-      if (sentCard?.key?.id) this.botSentMessageIds.add(sentCard.key.id);
+        if (!editedAckToCode) {
+          const copyOnlySent = await sock.sendMessage(remoteJid, { text: rawCode }).catch(() => null);
+          if (copyOnlySent?.key?.id) this.botSentMessageIds.add(copyOnlySent.key.id);
+        }
 
-      if (usedButtonCard && !updatedAckInPlace) {
-        const plainSummarySent = await sock
-          .sendMessage(remoteJid, { text: step2.readySummaryText })
-          .catch(() => null);
-        if (plainSummarySent?.key?.id) this.botSentMessageIds.add(plainSummarySent.key.id);
-      }
-
-      // Send standalone copy-only code message right underneath for effortless mobile tap-to-copy
-      const copyOnlySent = await sock.sendMessage(remoteJid, { text: rawCode });
-      if (copyOnlySent?.key?.id) this.botSentMessageIds.add(copyOnlySent.key.id);
-
-      // If WhatsApp filters/single-ticks the native_flow Copy Box for another recipient
-      // (no DELIVERY_ACK within 2.2s), deliver the full text Pairing Card automatically
-      // so non-self recipients always see the full code box & instructions.
-      if (
-        usedButtonCard &&
-        sentCard?.key?.id &&
-        !isRecipientSelfChat(
-          remoteJid,
-          sock.user as any,
-          String((sock as any).__sessionPhoneOverride || (sock?.user?.id ? '' : this.phoneNumber || ''))
-        )
-      ) {
+        // Only send the plain-text fallback card if WhatsApp explicitly reports a delivery error
+        // for the interactive card — never on a slow DELIVERY_ACK timeout.
         const cardId = String(sentCard.key.id);
         void (async () => {
           const outcome = await this.waitForInteractiveDeliveryOutcome(cardId, 2200);
-          if (shouldTriggerInteractiveFallback({ ...outcome, isSelfChat: false })) {
+          if (shouldSendPairFallbackOnOutcome(outcome)) {
             const fallbackCardSent = await sock
               .sendMessage(remoteJid, { text: step2.fallbackText }, quotedMsg ? { quoted: quotedMsg } : undefined)
               .catch(() => sock.sendMessage(remoteJid, { text: step2.fallbackText }).catch(() => null));
             if (fallbackCardSent?.key?.id) this.botSentMessageIds.add(fallbackCardSent.key.id);
           }
         })();
+      } else {
+        // Interactive relay failed synchronously: reuse the "Generating..." bubble for the full
+        // fallback text card (or send it once if edit fails).
+        let editedAckToFallback = false;
+        if (ackSent?.key) {
+          const editedAck = await sock
+            .sendMessage(remoteJid, {
+              text: step2.fallbackText,
+              edit: ackSent.key,
+            })
+            .catch(() => null);
+          if (editedAck?.key?.id) {
+            this.botSentMessageIds.add(editedAck.key.id);
+            editedAckToFallback = true;
+          }
+        }
+        if (!editedAckToFallback) {
+          let fallbackSent: any = null;
+          try {
+            fallbackSent = await sock.sendMessage(
+              remoteJid,
+              { text: step2.fallbackText },
+              { quoted: quotedMsg }
+            );
+          } catch {
+            fallbackSent = await sock.sendMessage(remoteJid, { text: step2.fallbackText }).catch(() => null);
+          }
+          if (fallbackSent?.key?.id) this.botSentMessageIds.add(fallbackSent.key.id);
+        }
       }
 
       this.executedCommandsCount++;
@@ -19819,17 +19820,30 @@ class WhatsAppService {
       );
     } catch (err: any) {
       const errMsg = err?.message || 'Unable to generate pairing code right now.';
+      const failText = `❌ *Pairing Failed for +${parsed.phone}*\n_${errMsg}_\n\n💡 Make sure the number includes country code (e.g. *${configuredPrefix}pair 923001234567*) and try again.`;
       this.addLog(`WhatsApp .pair failed for +${parsed.phone}: ${errMsg}`, 'error');
       try {
-        const failSent = await sock.sendMessage(
-          remoteJid,
-          {
-            text: `❌ *Pairing Failed for +${parsed.phone}*\n_${errMsg}_\n\n💡 Make sure the number includes country code (e.g. *${configuredPrefix}pair 923001234567*) and try again.`,
-          },
-          { quoted: quotedMsg }
-        );
-        if (failSent?.key?.id) this.botSentMessageIds.add(failSent.key.id);
+        let updatedFail = false;
+        if (ackSent?.key) {
+          const editedFail = await sock
+            .sendMessage(remoteJid, { text: failText, edit: ackSent.key })
+            .catch(() => null);
+          if (editedFail?.key?.id) {
+            this.botSentMessageIds.add(editedFail.key.id);
+            updatedFail = true;
+          }
+        }
+        if (!updatedFail) {
+          const failSent = await sock.sendMessage(
+            remoteJid,
+            { text: failText },
+            { quoted: quotedMsg }
+          );
+          if (failSent?.key?.id) this.botSentMessageIds.add(failSent.key.id);
+        }
       } catch {}
+    } finally {
+      this.inFlightPairCommands.delete(inFlightPairKey);
     }
   }
 

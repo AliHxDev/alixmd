@@ -9,6 +9,7 @@ import {
   buildInteractiveRelayAdditionalNodes,
   buildTopLevelInteractiveMessageContent,
   sanitizeInteractiveContextInfo,
+  shouldSendPairFallbackOnOutcome,
   shouldTriggerInteractiveFallback,
 } from './interactivePayload';
 import { buildPairStep2InteractiveOptions } from './commands';
@@ -290,4 +291,12 @@ test('buildPairStep2InteractiveOptions includes id and copy_code in cta_copy plu
   assert.equal(parsed.copy_code, 'ABCD1234');
   assert.ok(step2.fallbackText.includes('ABCD-1234'));
 });
+
+test('shouldSendPairFallbackOnOutcome triggers fallback only on explicit delivery error', () => {
+  assert.equal(shouldSendPairFallbackOnOutcome({ delivered: false, errored: false }), false);
+  assert.equal(shouldSendPairFallbackOnOutcome({ delivered: true, errored: false }), false);
+  assert.equal(shouldSendPairFallbackOnOutcome({ delivered: true, errored: true }), false);
+  assert.equal(shouldSendPairFallbackOnOutcome({ delivered: false, errored: true }), true);
+});
+
 

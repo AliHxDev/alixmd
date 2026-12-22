@@ -145,3 +145,16 @@ export function shouldTriggerInteractiveFallback(params: {
   if (params.errored) return true;
   return !params.isSelfChat;
 }
+
+/**
+ * Decides whether `.pair` should send a plain-text fallback card after relaying
+ * an interactive card. Only falls back on an explicit delivery error so slow
+ * `DELIVERY_ACK` receipts never produce duplicate messages.
+ */
+export function shouldSendPairFallbackOnOutcome(outcome: {
+  delivered: boolean;
+  errored?: boolean;
+}): boolean {
+  return Boolean(outcome?.errored && !outcome?.delivered);
+}
+
